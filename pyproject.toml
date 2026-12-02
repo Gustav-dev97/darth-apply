@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "vue-tauri-fastapi-sidecar"
 version = "0.1.0"
 description = "Python sidecar for the Tauri application"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -16,7 +16,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "fastapi==0.95.2",
+    "fastapi>=0.115",
     "uvicorn[standard]",
     "sse-starlette==1.6.5",
     "pyinstaller==5.13.0",
@@ -25,12 +25,19 @@ dependencies = [
     "python-docx>=1.2.0",
     "pymupdf>=1.26.5",
     "requests>=2.32.5",
-    "llama-cpp-python>=0.3.36",
+    "llama-cpp-python[server]>=0.3.36",
+    "restruct-cv>=0.3.3",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "crewai>=1.15.45",
 ]
 
 [project.optional-dependencies]
 dev = [
     # Add development specific dependencies here if needed
 ]
+
+[tool.uv.sources]
+llama-cpp-python = { url = "https://github.com/JamePeng/llama-cpp-python/releases/download/v0.3.46-cu131-win-20260808/llama_cpp_python-0.3.46+cu131-cp313-cp313-win_amd64.whl" }
 
 # Configuration for tools like black, ruff, pytest can also go here
