@@ -18,7 +18,7 @@
 </div>
 
 > [!WARNING]
-> **Status: em desenvolvimento ativo.** As fases 0–3 estão concluídas. A estrutura desktop do Tauri, o frontend em Vue 3, o backend em FastAPI, o mecanismo de IA local (Gemma 2 9B via `llama-cpp-python`) e o gerador de currículos compatíveis com ATS (DOCX + PDF) estão totalmente operacionais. Os próximos marcos são o instalador personalizado e a camada de automação com Playwright.
+> **Status: em desenvolvimento ativo.** As fases 0–4 estão concluídas. A estrutura desktop do Tauri, o frontend em Vue 3, o backend em FastAPI, o **mecanismo de IA multiagente** (Gemma 2 9B para texto + Gemma 3 4B Vision para análise de layout, orquestrados pelo **CrewAI**), o gerador de currículos compatíveis com ATS (DOCX + PDF) e a **importação de modelos por drag-and-drop** estão totalmente operacionais. Os próximos marcos são o instalador personalizado e a camada de automação com Playwright.
 
 ## Índice
 
@@ -26,7 +26,7 @@
 - [Tecnologias](#tecnologias)
 - [Desenvolvimento](#desenvolvimento)
 - [Executando o aplicativo (Desenvolvimento)](#executando-o-aplicativo-desenvolvimento)
-- [Modelo de IA Local](#modelo-de-ia-local)
+- [Modelos de IA Locais](#modelos-de-ia-locais)
 - [Compilação da Versão de Lançamento](#compilacao-da-versao-de-lancamento)
 - [Estrutura do Projeto](#estrutura-do-projeto)
 - [Roteiro](#roteiro)
@@ -43,7 +43,8 @@ O nome é uma brincadeira: se os recrutadores automatizam a seleção de candida
 Princípios fundamentais:
 
 - **Prioridade local.** Seu perfil, currículos, histórico de candidaturas e sessões do navegador nunca saem da sua máquina. Nenhum servidor central.
-- **Sem APIs externas de IA.** O LLM é executado inteiramente na sua máquina. Sem limites de uso, custos ou indisponibilidade de serviços.
+- **Sem APIs externas de IA.** Todos os LLMs são executados inteiramente na sua máquina. Sem limites de uso, custos ou indisponibilidade de serviços.
+- **Mente colmeia.** Múltiplos agentes especializados (texto e visão) orquestrados pelo CrewAI, cada um com a sua tarefa.
 - **Fidelidade ao candidato.** A IA reformula o conteúdo fornecido pelo usuário — nunca inventa experiências, empresas, certificações ou tecnologias.
 - **Assistido, não imprudente.** O envio de candidaturas exige aprovação explícita do usuário. Sem envio indiscriminado de candidaturas.
 - **A IA é uma ferramenta, não uma autoridade.** O usuário revisa tudo o que o LLM gera antes de utilizar o conteúdo.
@@ -55,10 +56,12 @@ Princípios fundamentais:
 | Estrutura desktop | **Tauri 2** | Janela nativa, bandeja do sistema, inicialização automática e instalador |
 | Frontend | **Vue 3 + TypeScript + Vite** | Interface do usuário |
 | Backend | **Python 3.13 + FastAPI** | Lógica principal, orquestração e processamento de documentos |
-| IA (local) | **llama-cpp-python + Gemma 2 9B** | Inferência de LLM 100% offline (GGUF, sem API) |
+| Orquestração de IA | **CrewAI** | Mente colmeia — agentes especializados com LLMs distintos |
+| IA (texto) | **llama-cpp-python + Gemma 2 9B** | Inferência 100% offline para redação (GGUF, sem API) |
+| IA (visão) | **llama-cpp-python + Gemma 3 4B Vision** | Análise visual do layout de currículos enviados |
 | Banco de dados | **SQLite + SQLAlchemy** | Persistência local |
 | Documentos | **python-docx + LibreOffice headless** | Geração de DOCX e PDF compatíveis com ATS |
-| Análise de PDF | **PyMuPDF** | Verificação ATS dos arquivos gerados |
+| Análise de PDF | **PyMuPDF** | Extração determinística de geometria (colunas, fontes, ícones) |
 | Automação | **Playwright** *(planejado)* | Automação do navegador e preenchimento de formulários |
 
 ## Desenvolvimento
@@ -87,6 +90,9 @@ uv venv
 uv pip install .
 ```
 
+> [!NOTE]
+> O `uv pip install .` baixa automaticamente a wheel customizada do `llama-cpp-python` (fork JamePeng) apontada no `pyproject.toml`. Isso pode levar alguns minutos na primeira execução (a wheel tem ~300 MB).
+
 ## Executando o aplicativo (Desenvolvimento)
 
 O Darth Apply utiliza um **único comando unificado** para iniciar toda a estrutura (backend + frontend + janela Tauri) com suporte completo a atualização automática durante o desenvolvimento.
@@ -97,34 +103,109 @@ pnpm dev
 
 O que esse comando faz internamente:
 
-Inicia o backend FastAPI em `http://127.0.0.1:8008` usando nodemon. Isso significa que qualquer alteração em um arquivo `.py` dentro de `src/backends` reiniciará automaticamente o backend.
-
-Inicia o servidor de desenvolvimento Vite em `http://localhost:3000` com Hot Module Replacement (HMR). Qualquer alteração em um arquivo `.vue` ou `.ts` atualiza a interface instantaneamente, sem uma recarga completa.
-
-Aguarda até que ambas as portas estejam disponíveis e, em seguida, abre a janela desktop do Tauri.
+- Inicia o backend FastAPI em `http://127.0.0.1:8008` usando nodemon. Qualquer alteração em um arquivo `.py` dentro de `src/backends` reiniciará automaticamente o backend.
+- Inicia o **servidor de texto (Gemma 2)** em `http://127.0.0.1:8001` como subprocesso.
+- Inicia o **servidor de visão (Gemma 3)** em `http://127.0.0.1:8003` como subprocesso.
+- Inicia o servidor de desenvolvimento Vite em `http://localhost:3000` com Hot Module Replacement (HMR).
+- Aguarda até que as portas estejam disponíveis, e então abre a janela desktop do Tauri.
 
 > [!TIP]
-> Você não precisa mais abrir dois terminais. Basta executar `pnpm dev` e começar a programar. Se precisar interromper tudo, pressione Ctrl+C uma vez.
+> Você não precisa mais abrir dois terminais nem iniciar servidores manualmente. Basta executar `pnpm dev` e começar a programar. Se precisar interromper tudo, pressione `Ctrl+C` uma vez.
 
-## Modelo de IA Local
+## Modelos de IA Locais
 
-O mecanismo de IA local requer um arquivo de modelo GGUF. Como o modelo possui aproximadamente 7 GB, ele não é armazenado no repositório (o GitHub limita arquivos a 100 MB).
+O Darth Apply usa **três arquivos de modelo** rodando localmente. Nenhum deles é commitado no repositório (somam ~11 GB).
 
-Durante o desenvolvimento, você deve baixá-lo manualmente:
+### O que baixar
 
-Baixe o Gemma 2 9B (Q6_K) no Hugging Face: bartowski/gemma-2-9b-it-GGUF
+| Arquivo | Tamanho | Função |
+|---|---|---|
+| `gemma-2-9b-it-Q6_K.gguf` | ~7 GB | **Texto** — reescreve resumo, experiências, projetos e cursos |
+| `gemma-3-4b-it-Q4_K_M.gguf` | ~3 GB | **Visão** — analisa o layout de currículos enviados |
+| `mmproj-model-f16.gguf` | ~850 MB | Projetor de visão (obrigatório para o Gemma 3) |
 
-Coloque o arquivo `.gguf` no diretório de dados do aplicativo:
+### Onde baixar
 
-```text
-%APPDATA%\DarthApply\models\gemma-2-9b-it-Q6_K.gguf
+- **Gemma 2 9B (Q6_K):** [bartowski/gemma-2-9b-it-GGUF](https://huggingface.co/bartowski/gemma-2-9b-it-GGUF) — arquivo `gemma-2-9b-it-Q6_K.gguf`.
+- **Gemma 3 4B (Q4_K_M):** [bartowski/google_gemma-3-4b-it-GGUF](https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF) — arquivo `gemma-3-4b-it-Q4_K_M.gguf`.
+- **mmproj oficial (obrigatório):** baixe **diretamente do repositório `ggml-org/gemma-3-4b-it-GGUF`** com o comando abaixo. O arquivo tem ~851 MB e o hash SHA256 deve ser `8c0fb064b019a6972856aaae2c7e4792858af3ca4561be2dbf649123ba6c40cb`.
+
+```powershell
+$dir = "$env:APPDATA\DarthApply\models"
+uvx --from huggingface_hub hf download ggml-org/gemma-3-4b-it-GGUF mmproj-model-f16.gguf --local-dir $dir
+(Get-FileHash "$dir\mmproj-model-f16.gguf" -Algorithm SHA256).Hash -eq "8c0fb064b019a6972856aaae2c7e4792858af3ca4561be2dbf649123ba6c40cb"
 ```
 
-Na versão de lançamento, o modelo será incluído diretamente no instalador (veja abaixo), portanto os usuários finais não precisarão baixar nada.
+> [!IMPORTANT]
+> O `mmproj-model-f16.gguf` precisa ser **o do repositório `ggml-org/gemma-3-4b-it-GGUF`**. Arquivos de outros forks (como `mmproj-gemma-3-4b-it-f16.gguf` do `bartowski`) têm tamanho e hash diferentes e causam erro na análise visual. Se o comando acima retornar `False`, apague o arquivo e baixe novamente.
+
+### Onde colocar
+
+Crie a pasta e salve os três arquivos:
+
+```text
+%APPDATA%\DarthApply\models\
+├── gemma-2-9b-it-Q6_K.gguf
+├── gemma-3-4b-it-Q4_K_M.gguf
+└── mmproj-model-f16.gguf
+```
+
+### Requisito especial: `llama-cpp-python` com suporte a visão
+
+O `llama-cpp-python` do PyPI **não inclui** o `Gemma3ChatHandler` necessário para a análise visual. O projeto já resolve isso via `pyproject.toml`, que aponta para uma wheel pré-compilada do fork **JamePeng**:
+
+```toml
+[tool.uv.sources]
+llama-cpp-python = { url = "https://github.com/JamePeng/llama-cpp-python/releases/download/..." }
+```
+
+O `uv sync` (ou `uv pip install .`) baixa a wheel automaticamente. **Verifique após a instalação:**
+
+```powershell
+uv run python -c "from llama_cpp.llama_chat_format import Gemma3ChatHandler; print('OK')"
+```
+
+Se aparecer `OK`, tudo certo. Se der `ImportError`, sua configuração (versão do Python ou do CUDA) é diferente da wheel padrão. Siga as instruções em [JamePeng/llama-cpp-python releases](https://github.com/JamePeng/llama-cpp-python/releases) para baixar a wheel compatível:
+
+- **Python 3.10/3.11/3.12/3.13** — escolha a `cpXXX` correspondente
+- **CUDA 12.4 / 12.8 / 13.1** — escolha a `cuXXX` correspondente
+- **CPU only** — busque builds `cpu` ou compile do source
+
+> [!NOTE]
+> Após a instalação, confirme que o `llama-cpp-python` é a versão `0.3.46` (com suporte a visão) e que o `pyproject.toml` aponta para a wheel correta:
+>
+> ```powershell
+> Select-String -Path pyproject.toml -Pattern "llama-cpp-python"
+> uv run python -c "import llama_cpp; print(llama_cpp.__version__, llama_cpp.llama_supports_gpu_offload())"
+> ```
+>
+> O esperado é `0.3.46` (ou `0.3.46+cu131`) e `True` se houver GPU compatível. Se o `uv run` continuar trocando o pacote a cada execução, o `pyproject.toml` pode estar apontando para uma fonte diferente da wheel instalada; ajuste a URL no `[tool.uv.sources]` para a wheel exata do seu ambiente.
+
+### Como o app usa esses modelos
+
+O backend inicia **dois servidores** `llama-cpp` em segundo plano (portas **8001** e **8003**):
+
+| Porta | Modelo | Uso |
+|---|---|---|
+| 8001 | Gemma 2 9B | Todas as operações de texto (resumo, experiências, projetos, cursos) |
+| 8003 | Gemma 3 Vision | Análise de layout de currículos na aba "Importar Modelo" |
+
+O **CrewAI** orquestra os agentes: o de visão (Gemma 3) descreve o layout, e o de texto (Gemma 2) compila o STYLE final. Se o Gemma 3 estiver ausente, a análise visual é desabilitada, mas o resto do app funciona normalmente.
+
+### O que fazer se um modelo estiver faltando
+
+O app **não falha** se um modelo estiver ausente — ele loga um aviso e continua. Verifique no terminal:
+
+```text
+[sidecar] Modelo de texto não encontrado.  ← Gemma 2 ausente (sem IA de texto)
+[sidecar] Modelo de visão ou mmproj não encontrado. IA de visão desabilitada.
+```
+
+Basta colocar o arquivo na pasta e reiniciar o app.
 
 ## Compilação da Versão de Lançamento
 
-O Darth Apply utiliza um instalador personalizado do Inno Setup 6 em vez do empacotador NSIS padrão do Tauri. O motivo é técnico: o instalador NSIS do Tauri possui um limite de 2 GB por arquivo, o que não comporta o modelo de IA local de aproximadamente 7 GB. O Inno Setup 6 oferece suporte a instaladores de tamanho arbitrário por meio de saída em múltiplos volumes.
+O Darth Apply utiliza um instalador personalizado do Inno Setup 6 em vez do empacotador NSIS padrão do Tauri. O motivo é técnico: o instalador NSIS do Tauri possui um limite de 2 GB por arquivo, o que não comporta os modelos de IA locais (que somam ~11 GB). O Inno Setup 6 oferece suporte a instaladores de tamanho arbitrário por meio de saída em múltiplos volumes.
 
 Fluxo de lançamento:
 
@@ -132,11 +213,11 @@ Fluxo de lançamento:
 # 1. Compilar o aplicativo Tauri sem gerar o instalador
 pnpm tauri build --no-bundle
 
-# 2. Copiar a saída da compilação + o modelo .gguf para uma pasta de build
+# 2. Copiar a saída da compilação + os arquivos .gguf para uma pasta de build
 # 3. Compilar o script do Inno Setup (.iss) para gerar o instalador final
 ```
 
-O instalador final será dividido em arquivos de múltiplos volumes (DarthApply-Setup.exe + DarthApply-Setup-1.bin, etc.), distribuídos em conjunto. O instalador inclui tanto o aplicativo quanto o modelo de IA, o que significa zero downloads durante a execução e nenhuma dependência de CDN.
+O instalador final será dividido em arquivos de múltiplos volumes (DarthApply-Setup.exe + DarthApply-Setup-1.bin, etc.), distribuídos em conjunto. O instalador inclui tanto o aplicativo quanto os modelos de IA, o que significa zero downloads durante a execução e nenhuma dependência de CDN.
 
 ## Estrutura do Projeto
 
@@ -152,6 +233,7 @@ darth-apply/
 │   │   ├── SkillList.vue
 │   │   ├── LinkList.vue
 │   │   ├── ResumeGenerator.vue
+│   │   ├── ResumeModelUploader.vue   # Drag-and-drop de currículo (análise visual)
 │   │   └── ProfileView.vue
 │   └── services/api.ts
 │
@@ -160,17 +242,24 @@ darth-apply/
 │   └── tauri.conf.json
 │
 ├── src/backends/                 # Backend Python
-│   ├── main.py                   # FastAPI + Uvicorn
+│   ├── main.py                   # FastAPI + Uvicorn + lifecycle dos modelos
+│   ├── ai/                       # Mente colmeia (CrewAI)
+│   │   ├── agents.py             # Agentes: Layout Analyst (visão) + Style Compiler (texto)
+│   │   ├── proxy.py              # Proxy OpenAI-compatível (Gemma 2)
+│   │   └── vision_server.py      # Servidor dedicado do Gemma 3 Vision
 │   ├── api/
 │   │   ├── profile.py            # CRUD do perfil
-│   │   ├── resume.py             # IA + geração de currículos
+│   │   ├── resume.py             # IA + geração + análise de layout
 │   │   ├── schemas.py            # Schemas Pydantic
-│   │   └── llm_manager.py        # Carregador do modelo GGUF
+│   │   └── llm_manager.py        # Carregador do modelo GGUF de texto
 │   ├── db/                       # Modelos e sessão SQLAlchemy
 │   └── resume_engine/
-│       ├── builder.py            # Gerador DOCX
+│       ├── builder.py            # Orquestrador: builder clássico OU layout importado
+│       ├── layout_extractor.py   # Mede o layout de um PDF (PyMuPDF)
+│       ├── layout_builder.py     # Renderiza DOCX a partir do layout medido
 │       ├── pdf_exporter.py       # DOCX → PDF via LibreOffice
-│       └── ats_checker.py        # Verificação ATS
+│       ├── ats_checker.py        # Verificação ATS
+│       └── models/               # STYLEs disponíveis (incluindo os importados por IA)
 │
 └── package.json
 ```
@@ -183,13 +272,15 @@ darth-apply/
 | 1 | SQLite + CRUD do perfil + primeiras telas | ✅ Concluído |
 | 2 | Importação de currículos, análise e exportação de DOCX/PDF compatíveis com ATS | ✅ Concluído |
 | 3 | Mecanismo de IA local (Gemma 2) para reformulação de resumo, experiência, projetos e cursos | ✅ Concluído |
-| 4 | Instalador Inno Setup com modelo de IA incluído | 🚧 Próximo |
-| 5 | Título profissional gerado por IA | 🚧 Próximo |
-| 6 | Descoberta de vagas + mecanismo de correspondência | ⏳ Planejado |
-| 7 | Adaptador Gupy (pesquisa + fluxo de candidatura) | ⏳ Planejado |
-| 8 | Adaptadores Indeed, Catho, Sólides | ⏳ Planejado |
-| 9 | Adaptador LinkedIn + direcionamento para candidaturas externas | ⏳ Planejado |
-| 10 | Integração Playwright + fluxo de aprovação | ⏳ Planejado |
+| 4 | Mente colmeia (CrewAI): Gemma 3 Vision + análise de layout + importação de modelos por drag-and-drop | ✅ Concluído |
+| 5 | Instalador Inno Setup com modelos de IA incluídos | 🚧 Próximo |
+| 6 | Título profissional gerado por IA | 🚧 Próximo |
+| 7 | Descoberta de vagas + mecanismo de correspondência | ⏳ Planejado |
+| 8 | Adaptador Gupy (pesquisa + fluxo de candidatura) | ⏳ Planejado |
+| 9 | Adaptadores Indeed, Catho, Sólides | ⏳ Planejado |
+| 10 | Adaptador LinkedIn + direcionamento para candidaturas externas | ⏳ Planejado |
+| 11 | Integração Playwright + fluxo de aprovação | ⏳ Planejado |
+| 12 | Simulador de entrevistas (agente conversacional) | ⏳ Planejado |
 
 ## Aviso Legal
 
@@ -209,3 +300,5 @@ Essa divisão respeita o licenciamento Apache 2.0 do template original, mantendo
 ## Créditos
 
 O Darth Apply foi desenvolvido com base no vue-tauri-fastapi-sidecar de @AlanSynn (Apache 2.0), que, por sua vez, foi fortemente inspirado no dieharders/example-tauri-v2-python-server-sidecar. Agradecimentos a ambos por disponibilizarem seu trabalho.
+
+A análise visual de currículos usa o **CrewAI** para orquestração de agentes e o fork [JamePeng/llama-cpp-python](https://github.com/JamePeng/llama-cpp-python) para suporte a modelos multimodais (Gemma 3 Vision).
