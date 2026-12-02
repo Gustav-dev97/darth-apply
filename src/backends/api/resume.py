@@ -470,15 +470,12 @@ def _save_upload_as_pdf(file: UploadFile, folder: Path) -> Path:
 
     source = folder / f"modelo{suffix}"
     source.write_bytes(file.file.read())
-
     if suffix == ".pdf":
         return source
 
     pdf_path = convert_docx_to_pdf(source, folder)
     if not pdf_path:
-        raise HTTPException(
-            503, "Não foi possível converter o DOCX. Verifique o LibreOffice."
-        )
+        raise HTTPException(503, "Não foi possível converter o DOCX. Verifique o LibreOffice.")
     return Path(pdf_path)
 
 
@@ -486,7 +483,7 @@ def _classify_section(title: str, sample: str) -> list[str]:
     """Gemma 3 via CrewAI: só é chamado quando o título da seção é desconhecido."""
     from crewai import Agent, Crew, Task
     from ai.agents import VISION_LLM
-    from resume_engine.layout_extractor import SECTION_KEYS
+    from resume_engine.layout_extractor import SECTION_HELP, SECTION_KEYS
 
     try:
         agent = Agent(
@@ -501,7 +498,10 @@ def _classify_section(title: str, sample: str) -> list[str]:
         task = Task(
             description=(
                 f"Título da seção: {title}\nTrecho do conteúdo:\n{sample[:600]}\n\n"
-                f"Escolha as categorias aplicáveis desta lista: {', '.join(SECTION_KEYS)}.\n"
+                "Categorias possíveis:\n" + "\n".join(f"- {k}: {SECTION_HELP[k]}" for k in SECTION_KEYS) + "\n\n"
+                "Decida pelo CONTEÚDO, não só pelo título. Se o conteúdo não combinar com nenhuma categoria "
+                "(por exemplo hobbies ou referências), responda 'nenhuma'. Não invente: uma lista de tecnologias "
+                "não é 'languages', e texto corrido não é 'contact'.\n"
                 "Responda apenas com os nomes escolhidos, separados por vírgula, ou 'nenhuma'."
             ),
             expected_output="Nomes de categorias separados por vírgula.",
@@ -531,7 +531,6 @@ def analyze_style(file: UploadFile = File(...)):
         f"{s['title']} → {', '.join(s['keys']) or 'não reconhecida'}" for s in layout["sections"]
     )
     return {"style": style, "visual_analysis": f"{style['description']}\n{summary}"}
-
 
 # =============================================================================
 # AI: Persistência de modelos inferidos

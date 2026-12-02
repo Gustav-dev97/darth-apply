@@ -25,9 +25,73 @@ ALIGN = {
 DEFAULT_TITLES = {
     "summary": "Resumo", "objective": "Objetivo", "experience": "Experiência",
     "projects": "Projetos", "education": "Formação", "courses": "Cursos",
-    "skills": "Habilidades", "languages": "Idiomas",
+    "skills": "Habilidades", "languages": "Idiomas", "awards": "Prêmios", "volunteer": "Voluntariado",
 }
-LANGUAGE_CATEGORY = re.compile(r"idioma|l[ií]ngua|language", re.I)
+# "Idiomas"/"Línguas"/"Languages" sozinhos; "Linguagens de programação" NÃO é idioma
+LANGUAGE_CATEGORY = re.compile(r"^\s*(?:idiomas?|l[ií]nguas?(?: estrangeiras)?|languages?|spoken languages)\s*$", re.I)
+# de qual seção do modelo uma seção nova deve herdar a aparência (a mais parecida primeiro)
+PREFERRED = {
+    "skills": ("languages", "courses"), "languages": ("skills", "courses"), "awards": ("courses", "education"),
+    "volunteer": ("experience", "projects"), "projects": ("experience", "volunteer"),
+    "experience": ("projects", "volunteer"), "courses": ("education", "awards"), "education": ("courses", "awards"),
+    "summary": ("objective",), "objective": ("summary",),
+}
+GROUPS = {
+    "work": {"experience", "projects", "volunteer"},
+    "study": {"education", "courses", "awards"},
+    "side": {"skills", "languages", "contact", "summary", "objective"},
+}
+
+
+def _plain_word(text: str) -> str:
+    import unicodedata
+
+    return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower().strip()
+
+
+def _is_language(skill) -> bool:
+    """Idioma falado? Decide pelo nome do item (Inglês, Espanhol...) e só então pela categoria."""
+    from .layout_extractor import HUMAN_LANGUAGES, PROGRAMMING
+
+    name = _plain_word(getattr(skill, "name", ""))
+    first = re.split(r"[\s\-–:(,/]+", name, maxsplit=1)[0]
+    if first in HUMAN_LANGUAGES:
+        return True
+    return bool(LANGUAGE_CATEGORY.match(getattr(skill, "category", "") or "")) and name not in PROGRAMMING \
+        and first not in PROGRAMMING
+
+
+def _pick(item, *names, default=""):
+    for name in names:
+        value = item.get(name) if isinstance(item, dict) else getattr(item, name, None)
+        if value:
+            return value
+    return default
+
+
+def _spoken_languages(profile) -> list[str]:
+    """Idiomas do perfil: campo próprio (quando existir) + itens de habilidades que são idiomas."""
+    result = []
+    for item in getattr(profile, "languages", None) or []:
+        if isinstance(item, str):
+            result.append(item)
+        else:
+            name = _pick(item, "name", "language", "idioma")
+            level = _pick(item, "level", "proficiency", "nivel")
+            if name:
+                result.append(f"{name} - {level}" if level else name)
+    result += [s.name for s in (profile.skills or []) if _is_language(s)]
+    return list(dict.fromkeys(result))
+
+
+def _extra_items(profile, key: str) -> list:
+    """Prêmios e voluntariado (campos que a aplicação ainda vai ganhar); vazio se não existirem."""
+    attrs = {"awards": ("awards", "prizes"), "volunteer": ("volunteer_work", "volunteering", "volunteers", "volunteer")}[key]
+    for attr in attrs:
+        items = getattr(profile, attr, None)
+        if items:
+            return list(items)
+    return []
 
 
 # ---------------------------------------------------------------- fontes
@@ -332,6 +396,18 @@ def _description(box, text, body):
             _run(p, cleaned, body)
 
 
+def _atomic(function):
+    """Uma entrada (título + descrição) nunca é partida entre duas páginas."""
+    def wrapper(box, *args, **kwargs):
+        before = len(box.paragraphs)
+        function(box, *args, **kwargs)
+        for p in box.paragraphs[before:][:-1]:
+            p.paragraph_format.keep_with_next = True
+    wrapper.__name__ = function.__name__
+    return wrapper
+
+
+@_atomic
 def _entry(box, section, title, date, description, link, location, first):
     body, fmt = section["body"], section["format"]
     style = fmt.get("title") or {**body, "bold": True, "uppercase": False, "bullet": "", "suffix": ""}
@@ -362,6 +438,7 @@ def _entry(box, section, title, date, description, link, location, first):
         _run(p, ")", body, bold=True, italic=False)
 
 
+@_atomic
 def _head_entry(box, section, values, description, first):
     """Entrada cujo cabeçalho tem várias linhas (ex.: empresa / cargo / datas), como no modelo."""
     head = section["format"]["head"]
@@ -409,7 +486,7 @@ def _labelled(box, section, key, items):
 def _render(box, key, profile, section, has_languages, width, first):
     body, fmt = section["body"], section["format"]
     skills = list(profile.skills or [])
-    languages = [s.name for s in skills if LANGUAGE_CATEGORY.search(s.category or "")]
+    languages = _spoken_languages(profile)
 
     head = fmt.get("head")
     date_style = (head or {}).get("date", {})
@@ -506,6 +583,36 @@ def _render(box, key, profile, section, has_languages, width, first):
                 if meta:
                     _run(p, f" – {meta}.", body, bold=False)
 
+    elif key == "awards":
+        for item in _extra_items(profile, "awards"):
+            if isinstance(item, str):
+                title, issuer, when_text, text = item, "", "", ""
+            else:
+                title = _pick(item, "title", "name")
+                issuer = _pick(item, "issuer", "organization", "institution", "company")
+                received = _pick(item, "date", "received_at", "year", "awarded_at", default=None)
+                when_text = str(getattr(received, "year", received)) if received else ""
+                text = _pick(item, "description")
+            p = _text_para(box, {**body, "justify": False}, body.get("bullet", ""), indent=0)
+            _run(p, title, body, bold=True)
+            meta = ", ".join(v for v in (issuer, when_text) if v)
+            if meta:
+                _run(p, f" – {meta}", body, bold=False)
+            if text:
+                _description(box, text, body)
+
+    elif key == "volunteer":
+        for index, item in enumerate(_extra_items(profile, "volunteer")):
+            if isinstance(item, str):
+                _entry(box, section, item, "", "", None, None, first and index == 0)
+                continue
+            if isinstance(item, dict):
+                item = SimpleNamespace(**{"start_date": None, "end_date": None, "is_current": False, **item})
+            title = " | ".join(v for v in (_pick(item, "role", "title", "name"),
+                                           _pick(item, "organization", "company", "institution")) if v)
+            date = _range(item, " – ") if _pick(item, "start_date", default=None) else ""
+            _entry(box, section, title, date, _pick(item, "description"), None, None, first and index == 0)
+
     elif key == "languages" and languages:
         if fmt.get("grid") and not fmt.get("labels", {}).get("languages"):
             for start in range(0, len(languages), 2):
@@ -523,9 +630,12 @@ def _render(box, key, profile, section, has_languages, width, first):
     elif key == "skills":
         groups: dict[str, list[str]] = {}
         for skill in skills:
-            if has_languages and LANGUAGE_CATEGORY.search(skill.category or ""):
+            if has_languages and _is_language(skill):
                 continue
-            groups.setdefault(skill.category or "Geral", []).append(skill.name)
+            category = skill.category or "Geral"
+            if LANGUAGE_CATEGORY.match(category) and not _is_language(skill):
+                category = "Outras"  # item que não é idioma dentro de uma categoria de idiomas
+            groups.setdefault(category, []).append(skill.name)
         if not groups:
             return
         mode = fmt.get("list_mode", "inline")
@@ -577,7 +687,8 @@ def _has_data(key, profile) -> bool:
         "experience": profile.experiences, "projects": profile.projects,
         "education": profile.educations, "courses": profile.courses,
         "skills": skills,
-        "languages": [s for s in skills if LANGUAGE_CATEGORY.search(s.category or "")],
+        "languages": _spoken_languages(profile),
+        "awards": _extra_items(profile, "awards"), "volunteer": _extra_items(profile, "volunteer"),
     }[key])
 
 
@@ -603,24 +714,47 @@ def _plan_sections(profile, layout) -> list[dict]:
     in_header = {"objective"} if "objective" not in template_keys else set()
     if "languages" not in template_keys:
         in_header.add("languages")  # aparecem junto das habilidades
-    model = max(layout["sections"], key=lambda s: len(s["keys"]))
-    model = {k: v for k, v in model.items() if k not in ("rule", "row", "span", "cols", "x", "use_summary")}
-    column = "left" if layout["columns"] else "main"
+    upper = layout["sections"][0]["title"].isupper()
     for key in DEFAULT_TITLES:
-        if key not in used and key not in in_header and _has_data(key, profile):
-            title = DEFAULT_TITLES[key]
-            if layout["sections"][0]["title"].isupper():
-                title = title.upper()
-            planned.append({**model, "title": title, "keys": [key], "column": column, "gaps": {}})
+        if key in used or key in in_header or not _has_data(key, profile):
+            continue
+        # dado sem seção no modelo: cria a seção no lugar mais coerente (perto das parecidas, na mesma coluna)
+        group = next(g for g in GROUPS.values() if key in g)
+        model = next((s for want in PREFERRED.get(key, ()) for s in layout["sections"] if want in s["keys"]), None)
+        model = model or max(layout["sections"], key=lambda s: len(s["keys"]))
+        model = {k: v for k, v in model.items() if k not in ("rule", "row", "span", "cols", "x", "use_summary")}
+        title = DEFAULT_TITLES[key].upper() if upper else DEFAULT_TITLES[key]
+        section = {**model, "title": title, "keys": [key], "gaps": {}, "format": {**model["format"]}}
+        section["format"].pop("head", None)  # o cabeçalho de várias linhas é do tipo de seção original
+        if not layout["columns"]:
+            section["column"] = "main"
+        same_column = [i for i, s in enumerate(planned) if s["column"] == section["column"]]
+
+        def after(keys):
+            return max((i for i in same_column if set(planned[i]["keys"]) & set(keys)), default=None)
+
+        if layout.get("grid"):
+            at = len(planned)  # grade: não separa seções lado a lado
+        elif key in ("summary", "objective") and same_column:
+            at = same_column[0]  # apresentação vem antes de tudo
+        else:
+            anchor = after(PREFERRED.get(key, ())) if key != "skills" else after(("skills", "languages"))
+            anchor = anchor if anchor is not None else after(group)
+            at = len(planned) if anchor is None else anchor + 1
+        planned.insert(at, section)
     return planned
 
 
-def _add_sections(box, profile, layout, sections, width, first_before=None, bleed=False):
+def _add_sections(box, profile, layout, sections, width, first_before=None, bleed=False, keep=frozenset()):
     has_languages = any("languages" in s["keys"] for s in sections)
     for index, section in enumerate(sections):
+        start = len(box.paragraphs)
         _heading(box, section, layout, first_before if index == 0 else None, bleed=bleed)
         for position, key in enumerate(section["keys"]):
             _render(box, key, profile, section, has_languages, width, position == 0)
+        if index in keep:  # seção inteira na mesma página: todos os parágrafos, menos o último, grudam no seguinte
+            for p in box.paragraphs[start:][:-1]:
+                p.paragraph_format.keep_with_next = True
 
 
 ENTRY_ATTR = {"experience": "experiences", "projects": "projects", "education": "educations", "courses": "courses"}
@@ -651,6 +785,7 @@ def _table(doc, widths, pads):
 
 def _finish_table(doc, table):
     for row in table.rows:
+        row._tr.get_or_add_trPr().append(_el("cantSplit"))
         for cell in row.cells:
             _drop_first_empty(cell)
     for element in list(table._tbl.iter(qn("w:keepNext"))):  # impede a quebra de página dentro da célula
@@ -809,7 +944,7 @@ def _set_background(doc, color: str):
     )
 
 
-def build_from_layout(profile, style: dict):
+def _build(profile, style: dict, keep=frozenset()):
     layout = style["layout"]
     page = layout["page"]
     doc = Document()
@@ -820,6 +955,11 @@ def build_from_layout(profile, style: dict):
     normal.paragraph_format.line_spacing = 1.0
     if layout.get("background"):
         _set_background(doc, layout["background"])
+    # modo de compatibilidade do Word 2013+: a tabela começa exatamente na margem (no modo 14, que é o
+    # padrão do python-docx, o Word e os LibreOffice novos recuam a tabela pela margem interna da 1ª célula)
+    for setting in doc.settings.element.iter(qn("w:compatSetting")):
+        if setting.get(qn("w:name")) == "compatibilityMode":
+            setting.set(qn("w:val"), "15")
 
     section = doc.sections[0]
     section.page_width, section.page_height = Pt(page["width"]), Pt(page["height"])
@@ -853,5 +993,119 @@ def build_from_layout(profile, style: dict):
             tail.paragraph_format.line_spacing = Pt(1)
             _run(tail, " ", {"size": 1})
         else:
-            _add_sections(doc, profile, layout, sections, width, bleed=True)
+            _add_sections(doc, profile, layout, sections, width, bleed=True, keep=keep)
+    doc._planned = [s["title"] for s in _plan_sections(profile, layout)] if not two else []
+    return doc
+
+
+# ---------------------------------------------------------------- paginação
+
+def _soffice() -> str | None:
+    import os
+    import shutil
+
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for path in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    ):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _render_pdf(doc, folder) -> str | None:
+    """Converte o DOCX em PDF (LibreOffice, perfil próprio para não brigar com outra instância)."""
+    import subprocess
+    from pathlib import Path
+
+    exe = _soffice()
+    if not exe:
+        return None
+    folder = Path(folder)
+    source = folder / "paginacao.docx"
+    doc.save(str(source))
+    subprocess.run(
+        [exe, f"-env:UserInstallation={(folder / 'lo').as_uri()}", "--headless", "--convert-to", "pdf",
+         "--outdir", str(folder), str(source)],
+        capture_output=True, timeout=120,
+    )
+    pdf = folder / "paginacao.pdf"
+    return str(pdf) if pdf.exists() else None
+
+
+def _plain(text: str) -> str:
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _section_to_keep(doc, layout, folder, keep) -> int | None:
+    """Procura, no PDF gerado, a primeira seção que começa numa página e termina em outra
+    mas caberia inteira numa página só. Devolve o índice dela (ou None)."""
+    import pymupdf
+
+    pdf = _render_pdf(doc, folder)
+    if not pdf:
+        return None
+    with pymupdf.open(pdf) as rendered:
+        if rendered.page_count < 2:
+            return None
+        lines = []
+        for number, page in enumerate(rendered):
+            for block in page.get_text("dict")["blocks"]:
+                for line in block.get("lines", []):
+                    text = "".join(s["text"] for s in line["spans"]).strip()
+                    if text:
+                        lines.append((number, line["bbox"][1], line["bbox"][3], _plain(text)))
+        lines.sort(key=lambda l: (l[0], l[1]))
+        height = rendered[0].rect.height
+
+    page = layout["page"]
+    usable = height - page["top"] - page["bottom"]
+    starts, cursor = [], 0
+    for index, title in enumerate(doc._planned):
+        wanted = _plain(title)
+        found = next((i for i in range(cursor, len(lines)) if lines[i][3] == wanted), None)
+        if found is None:
+            continue
+        starts.append((index, found))
+        cursor = found + 1
+    ends = [s[1] for s in starts[1:]] + [len(lines)]
+    for (index, first), end in zip(starts, ends):
+        part = lines[first:end]
+        pages = sorted({l[0] for l in part})
+        if len(pages) < 2 or index in keep:
+            continue
+        total = sum(max(l[2] for l in part if l[0] == n) - min(l[1] for l in part if l[0] == n) for n in pages)
+        available = height - page["bottom"] - part[0][1]  # espaço que sobrava na página onde o título caiu
+        if total <= usable * 0.97 and available <= usable * 0.6:
+            return index
+    return None
+
+
+def build_from_layout(profile, style: dict, paginate: bool = True):
+    """Gera o DOCX. Se uma seção ficou dividida entre páginas e caberia inteira numa só, ela vai para a página seguinte."""
+    keep: set[int] = set()
+    doc = _build(profile, style, keep)
+    layout = style["layout"]
+    if not paginate or layout["columns"] or layout.get("grid"):
+        return doc
+    try:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            for _ in range(4):
+                index = _section_to_keep(doc, layout, folder, keep)
+                if index is None:
+                    break
+                keep.add(index)
+                doc = _build(profile, style, keep)
+    except Exception as e:  # sem LibreOffice ou erro de leitura: segue sem o ajuste
+        print(f"[AVISO] Paginação automática ignorada: {e}", flush=True)
     return doc

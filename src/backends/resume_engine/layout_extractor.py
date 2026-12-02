@@ -21,11 +21,44 @@ SECTION_PATTERNS = [
     ("projects", r"projeto|project|portfolio"),
     ("education", r"formacao academica|^formacao$|educacao|escolaridade|education"),
     ("courses", r"curso|certifica|formacao complementar|courses"),
-    ("skills", r"habilidade|conhecimento|competencia|tecnologia|skills"),
+    ("skills", r"habilidade|conhecimento|competencia|tecnologia|skills|linguagens|ferramentas|tools"),
     ("languages", r"idioma|linguas|languages"),
     ("contact", r"^contato|^contact|^dados pessoais"),
+    ("awards", r"premio|award|honra|conquista|reconhecimento|honors|achievement|realizac"),
+    ("volunteer", r"voluntari|volunteer|trabalho social|social work"),
 ]
 SECTION_KEYS = [key for key, _ in SECTION_PATTERNS]
+SECTION_HELP = {
+    "summary": "texto de apresentação/resumo profissional",
+    "objective": "objetivo profissional (uma frase)",
+    "experience": "empregos e cargos, com empresa e datas",
+    "projects": "projetos pessoais ou acadêmicos",
+    "education": "cursos de graduação, escola, faculdade",
+    "courses": "cursos livres e certificados",
+    "skills": "habilidades técnicas, tecnologias e competências",
+    "languages": "idiomas FALADOS (inglês, espanhol...) com nível; NÃO são linguagens de programação",
+    "contact": "telefone, e-mail, endereço, links",
+    "awards": "prêmios, honrarias e reconhecimentos",
+    "volunteer": "trabalho voluntário",
+}
+
+# idiomas falados (sem acento) e linguagens de programação: evitam confundir "Linguagens" com "Idiomas"
+HUMAN_LANGUAGES = {
+    "portugues", "ingles", "english", "espanhol", "spanish", "espanol", "frances", "french", "alemao", "german",
+    "italiano", "italian", "japones", "japanese", "chines", "chinese", "mandarim", "mandarin", "russo", "russian",
+    "arabe", "arabic", "hebraico", "hebrew", "coreano", "korean", "libras", "latim", "latin", "holandes", "dutch",
+    "sueco", "polones", "hindi", "turco", "grego", "catalao", "guarani", "portuguese", "esperanto",
+}
+LANGUAGE_LEVELS = re.compile(
+    r"\b(nativo|native|fluente|fluent|avancado|advanced|intermediario|intermediate|basico|basic|iniciante|"
+    r"beginner|proficiente|proficient|conversacao|bilingue|bilingual|a1|a2|b1|b2|c1|c2)\b"
+)
+PROGRAMMING = {
+    "java", "javascript", "typescript", "python", "c", "c++", "c#", "php", "ruby", "go", "golang", "rust", "sql",
+    "html", "css", "kotlin", "swift", "dart", "scala", "r", "bash", "shell", "perl", "lua", "matlab", "vb", "vba",
+    "delphi", "cobol", "assembly", "haskell", "elixir", "node", "nodejs", "react", "vue", "angular", "django",
+    "flask", "spring", "docker", "kubernetes", "git", "mysql", "postgresql", "mongodb", "html5", "css3",
+}
 
 SYMBOL_FONTS = ("symbol", "wingding", "webding", "dingbat", "cambriamath", "fontawesome")
 BULLETS = "•▪■●○◦‣➢➤⇨→»-–—*"
@@ -528,11 +561,31 @@ def _head_spec(key: str, content: list[Line], breaks: set, body: dict) -> dict |
     return {"lines": lines, "date": date, "gap": gap}
 
 
+def _plausible(key: str, content: list[Line]) -> bool:
+    """Confere se o conteúdo combina com a categoria sugerida (a IA às vezes erra: contato em "Prêmios")."""
+    texts = [l.body for l in content if l.body.strip()]
+    if key == "contact":
+        return bool(texts) and sum(bool(_contact_kinds(t)) for t in texts) >= max(1, len(texts) * 0.6)
+    if key == "languages":
+        def spoken(text):
+            words = set(re.findall(r"[a-z]+", _norm(text)))
+            return bool(words & HUMAN_LANGUAGES) or bool(LANGUAGE_LEVELS.search(_norm(text)))
+        return bool(texts) and sum(spoken(t) for t in texts) >= max(1, len(texts) * 0.5)
+    return True
+
+
+def _guess_by_content(content: list[Line]) -> list[str]:
+    """Título desconhecido: tenta decidir só pelo que está escrito debaixo dele."""
+    return [k for k in ("contact", "languages") if content and _plausible(k, content)]
+
+
 def _describe(line: Line, content, breaks, x0, x1, body_size, rules, classify):
     keys = match_keys(line.body)
+    if not keys:
+        keys = _guess_by_content(content)
     if not keys and classify:
         sample = "\n".join(l.text for l in content[:6])
-        keys = [k for k in classify(line.body, sample) if k in SECTION_KEYS]
+        keys = [k for k in classify(line.body, sample) if k in SECTION_KEYS and _plausible(k, content)]
     body, fmt = _section_format(content, x0, x1, body_size, rules, 3.4 if "contact" in keys else 2.2)
     if "courses" in keys:
         extra = [k for k in ("languages", "skills") if k in fmt.get("labels", {}) and k not in keys]
