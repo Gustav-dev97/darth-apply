@@ -11,19 +11,36 @@ import {
 const templates = ref<ResumeTemplate[]>([]);
 const selectedModel = ref<string>("");
 const generating = ref(false);
+const loadingTemplates = ref(false);
 const error = ref<string | null>(null);
+const templateError = ref<string | null>(null);
 const result = ref<ResumeGenerateResult | null>(null);
 
-onMounted(async () => {
-    try {
-        templates.value = await getResumeTemplates();
-        if (templates.value.length > 0) {
-            selectedModel.value = templates.value[0].id;
+async function loadTemplates(retries = 5) {
+    loadingTemplates.value = true;
+    templateError.value = null;
+    for (let attempt = 0; attempt < retries; attempt++) {
+        try {
+            templates.value = await getResumeTemplates();
+            if (templates.value.length > 0 && !selectedModel.value) {
+                selectedModel.value = templates.value[0].id;
+            }
+            loadingTemplates.value = false;
+            return;
+        } catch (e: any) {
+            if (attempt < retries - 1) {
+                // Espera 3s e tenta de novo (backend pode estar subindo)
+                await new Promise((r) => setTimeout(r, 3000));
+                continue;
+            }
+            templateError.value =
+                "Não foi possível carregar os modelos. O backend pode ainda estar iniciando.";
         }
-    } catch (e: any) {
-        error.value = e?.message ?? String(e);
     }
-});
+    loadingTemplates.value = false;
+}
+
+onMounted(() => loadTemplates());
 
 async function generate() {
     generating.value = true;
@@ -48,11 +65,17 @@ function download(fmt: "docx" | "pdf") {
     <div class="resume-gen">
         <h2>Gerar Currículo</h2>
         <p class="hint">
-            Escolha um modelo. O currículo é gerado em <strong>DOCX</strong> (editável,
-            ATS-friendly) e <strong>PDF</strong> (mesmo visual, pronto para envio).
+            Escolha um modelo. O currículo é gerado em <strong>DOCX</strong> e
+            <strong>PDF</strong> com o mesmo visual.
         </p>
 
-        <div class="field">
+        <p v-if="loadingTemplates" class="info">Carregando modelos…</p>
+        <p v-if="templateError" class="msg error">
+            {{ templateError }}
+            <button class="retry" @click="loadTemplates()">Tentar novamente</button>
+        </p>
+
+        <div v-if="!loadingTemplates && templates.length > 0" class="field">
             <label>Modelo</label>
             <select v-model="selectedModel" :disabled="generating">
                 <option v-for="t in templates" :key="t.id" :value="t.id">
@@ -61,7 +84,7 @@ function download(fmt: "docx" | "pdf") {
             </select>
         </div>
 
-        <button class="btn-generate" :disabled="generating || !selectedModel" @click="generate">
+        <button class="btn-generate" :disabled="generating || !selectedModel || loadingTemplates" @click="generate">
             {{ generating ? "Gerando…" : "Gerar Currículo" }}
         </button>
 
@@ -85,12 +108,8 @@ function download(fmt: "docx" | "pdf") {
                 </div>
                 <button @click="download('pdf')">Baixar</button>
             </div>
-            <div v-else class="warn">
-                PDF não gerado. Instale o LibreOffice para habilitar a conversão.
-            </div>
 
             <h3>Verificação ATS</h3>
-
             <div class="ats-block">
                 <h4>
                     DOCX
@@ -105,27 +124,11 @@ function download(fmt: "docx" | "pdf") {
                     </li>
                 </ul>
             </div>
-
-            <div v-if="result.pdf_ats" class="ats-block">
-                <h4>
-                    PDF
-                    <span :class="['badge', result.pdf_ats.passed ? 'ok' : 'fail']">
-                        {{ result.pdf_ats.passed ? "Aprovado" : "Reprovado" }}
-                    </span>
-                </h4>
-                <ul>
-                    <li v-for="c in result.pdf_ats.checks" :key="c.name" :class="c.passed ? 'ok' : 'fail'">
-                        {{ c.passed ? "✓" : "✗" }} {{ c.name }}
-                        <span v-if="c.detail" class="detail">({{ c.detail }})</span>
-                    </li>
-                </ul>
-            </div>
         </div>
     </div>
 </template>
 
 <style scoped>
-/* ... (mantenha os mesmos estilos da versão anterior) ... */
 .resume-gen {
     max-width: 720px;
 }
@@ -133,6 +136,12 @@ function download(fmt: "docx" | "pdf") {
 .hint {
     color: #555;
     font-size: 0.9rem;
+}
+
+.info {
+    color: #666;
+    font-size: 0.9rem;
+    font-style: italic;
 }
 
 .field {
@@ -203,7 +212,6 @@ function download(fmt: "docx" | "pdf") {
     border-radius: 4px;
     cursor: pointer;
     font-size: 0.85rem;
-    white-space: nowrap;
 }
 
 .path {
@@ -212,15 +220,6 @@ function download(fmt: "docx" | "pdf") {
     color: #555;
     word-break: break-all;
     margin-top: 0.15rem;
-}
-
-.warn {
-    background: #fff7e6;
-    border: 1px solid #f0c674;
-    border-radius: 6px;
-    padding: 0.6rem 1rem;
-    font-size: 0.9rem;
-    margin-bottom: 0.5rem;
 }
 
 .ats-block {
@@ -278,5 +277,16 @@ function download(fmt: "docx" | "pdf") {
 .msg.error {
     color: #b00020;
     font-size: 0.9rem;
+}
+
+.retry {
+    margin-left: 0.5rem;
+    background: #1f1f1f;
+    color: #fff;
+    border: 0;
+    padding: 0.25rem 0.6rem;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.85rem;
 }
 </style>

@@ -4,8 +4,11 @@ Resume generation endpoints.
 
 import json
 import re
+import tempfile
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+import fitz  # pymupdf
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, selectinload
 
@@ -25,6 +28,39 @@ from .llm_manager import get_llm
 router = APIRouter(prefix="/api/resume", tags=["resume"])
 
 DOCX_MEDIA = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+# Pasta onde os STYLEs (modelos) são salvos
+MODELS_DIR = Path(__file__).parent.parent / "resume_engine" / "models"
+
+# Mapeamento de fontes PDF (nomes técnicos) → nomes universais
+FONT_MAP = {
+    "lucidasansunicode": "Lucida Sans",
+    "lucidasans": "Lucida Sans",
+    "calibri": "Calibri",
+    "calibribold": "Calibri",
+    "timesnewromanpsmt": "Times New Roman",
+    "timesnewromanpsboldmt": "Times New Roman",
+    "arial": "Arial",
+    "arialbold": "Arial",
+    "helvetica": "Helvetica",
+    "georgia": "Georgia",
+    "verdana": "Verdana",
+    "cambria": "Cambria",
+    "cambriabold": "Cambria",
+    "garamond": "Garamond",
+    "trebuchetms": "Trebuchet MS",
+}
+
+# Fontes de símbolos (bullets, ícones) que devem ser ignoradas
+IGNORED_FONTS = {
+    "cambriamath",
+    "symbolmt",
+    "webdings",
+    "wingdings-regular",
+    "wingdings",
+    "wingdings2",
+    "wingdings3",
+}
 
 
 def _require_profile(db: Session) -> UserProfile:
@@ -70,6 +106,28 @@ def _clean_output(text: str) -> str:
     text = re.sub(r"\n+•", "\n•", text)
 
     return text.strip()
+
+
+def _normalize_font_name(font: str) -> str | None:
+    """Traduz o nome técnico do PDF para um nome universal. Retorna None se for símbolo."""
+    if not font:
+        return None
+    key = font.lower().replace(" ", "").replace("-", "").replace("_", "")
+    if any(ignored in key for ignored in IGNORED_FONTS):
+        return None
+    if key in FONT_MAP:
+        return FONT_MAP[key]
+    if any(
+        base in key
+        for base in ["sans", "serif", "roman", "arial", "calibri", "helvetica"]
+    ):
+        return font.split("-")[0].split(",")[0]
+    return None
+
+
+# =============================================================================
+# AI: Reescrita de texto
+# =============================================================================
 
 
 @router.post("/enhance-summary")
@@ -270,6 +328,268 @@ def enhance_description(payload: EnhanceDescriptionRequest):
         raise HTTPException(500, detail=f"Erro na geração: {str(e)}")
 
 
+# =============================================================================
+# AI: Análise de layout (drag-and-drop de currículo)
+# =============================================================================
+
+
+def _extract_pdf_style_metadata(pdf_path: Path) -> dict:
+    """Extrai fontes, tamanhos e posição do nome de um PDF."""
+    doc = fitz.open(str(pdf_path))
+    fonts: set[str] = set()
+    sizes: set[float] = set()
+    colors: set[int] = set()
+    biggest_span = None
+    max_size = 0.0
+    page_width = 0.0
+
+    for page_num, page in enumerate(doc):
+        page_width = page.rect.width
+        for block in page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    text = span.get("text", "").strip()
+                    if not text:
+                        continue
+                    font = span.get("font", "")
+                    size = round(span.get("size", 0), 1)
+                    color = span.get("color", 0)
+                    bbox = span.get("bbox", [0, 0, 0, 0])
+                    normalized = _normalize_font_name(font)
+                    if normalized:
+                        fonts.add(normalized)
+                    if size > 0:
+                        sizes.add(size)
+                    colors.add(color)
+                    if page_num == 0 and size > max_size:
+                        max_size = size
+                        x_center = (bbox[0] + bbox[2]) / 2
+                        biggest_span = {
+                            "text": text[:80],
+                            "size": size,
+                            "font": normalized or font,
+                            "x_center": round(x_center, 1),
+                            "page_center": round(page_width / 2, 1),
+                        }
+    doc.close()
+
+    return {
+        "fonts": sorted(fonts),
+        "sizes": sorted(sizes, reverse=True)[:10],
+        "colors": [f"#{c:06x}" for c in list(colors)[:5]],
+        "name_span": biggest_span,
+    }
+
+
+def _build_style_prompt(metadata: dict) -> str:
+    """Monta o prompt que será enviado ao agente."""
+    name_span = metadata.get("name_span") or {}
+    x_center = name_span.get("x_center", 0)
+    page_center = name_span.get("page_center", 1)
+    is_centered = abs(x_center - page_center) < 30 if page_center else False
+
+    fonts = metadata.get("fonts", [])
+    sizes = metadata.get("sizes", [])
+    biggest_size = sizes[0] if sizes else 22.0
+    name_size = name_span.get("size", biggest_size)
+    name_font = name_span.get("font", fonts[0] if fonts else "Calibri")
+    align_str = "center" if is_centered else "left"
+
+    return (
+        "Você é um analista de design de currículos. Receberá metadados extraídos "
+        "de um PDF e deve INFERIR um STYLE que reproduza aquele layout.\n\n"
+        "=== METADADOS EXTRAÍDOS DO PDF ===\n"
+        f"Fontes detectadas (use uma delas): {fonts}\n"
+        f"Tamanhos de fonte em ordem decrescente: {sizes}\n"
+        f"Cores detectadas: {metadata.get('colors', [])}\n"
+        f"Fonte do nome: {name_font}\n"
+        f"Tamanho do nome (maior span): {name_size}pt\n"
+        f"Posição X do nome: {x_center} (centro da página é {page_center})\n"
+        f"Alinhamento aparente do nome: {align_str}\n\n"
+        "=== REGRAS CRÍTICAS ===\n"
+        "1. Use APENAS valores que correspondam aos metadados acima.\n"
+        "2. NÃO copie valores padrão. Se o nome do PDF tem tamanho "
+        f"{name_size}pt, o name_size DEVE ser {name_size}.\n"
+        "3. Se a fonte detectada foi 'Lucida Sans', use 'Lucida Sans'. "
+        "Se foi 'Calibri', use 'Calibri'. NÃO invente.\n"
+        f"4. O name_align DEVE ser '{align_str}'.\n"
+        "5. Os outros campos (contact_size, section_size, body_size) devem ser "
+        "aproximadamente 40-50% menores que o name_size, seguindo a hierarquia "
+        "visual típica: nome > seção > corpo > meta.\n"
+        "6. Devolva APENAS o JSON, sem comentários.\n\n"
+        "=== ESTRUTURA ESPERADA ===\n"
+        "{\n"
+        '  "name": "Nome amigável (ex: Meu Currículo Pessoal)",\n'
+        '  "description": "Descrição curta do layout",\n'
+        f'  "font": "{name_font}",\n'
+        f'  "name_size": {name_size},\n'
+        f'  "name_align": "{align_str}",\n'
+        '  "name_has_line": false,\n'
+        '  "contact_size": <inferido, ex: 10.5>,\n'
+        f'  "contact_align": "{align_str}",\n'
+        '  "section_size": <inferido, ex: 12>,\n'
+        f'  "section_align": "{align_str}",\n'
+        '  "section_has_line": true,\n'
+        '  "body_size": <inferido, ex: 10.5>,\n'
+        '  "bullet_char": "•",\n'
+        '  "meta_size": <inferido, ex: 10>,\n'
+        '  "date_separator": " – ",\n'
+        '  "title_separator": "  |  "\n'
+        "}\n\n"
+        "Comece o JSON com { e termine com }."
+    )
+
+
+def _parse_style_json(text: str) -> dict | None:
+    """Extrai o JSON da resposta do LLM."""
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+
+
+def _pdf_to_image_base64(pdf_path: Path, page_num: int = 0) -> str:
+    """Converte uma página do PDF em PNG e retorna base64."""
+    import base64
+
+    doc = fitz.open(str(pdf_path))
+    page = doc[page_num]
+    pix = page.get_pixmap(dpi=150)
+    png_bytes = pix.tobytes("png")
+    doc.close()
+    return base64.b64encode(png_bytes).decode("utf-8")
+
+def _save_upload_as_pdf(file: UploadFile, folder: Path) -> Path:
+    """Salva o upload (PDF ou DOCX) e devolve o caminho de um PDF."""
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in (".pdf", ".docx"):
+        raise HTTPException(400, "Envie um arquivo PDF ou DOCX.")
+
+    source = folder / f"modelo{suffix}"
+    source.write_bytes(file.file.read())
+
+    if suffix == ".pdf":
+        return source
+
+    pdf_path = convert_docx_to_pdf(source, folder)
+    if not pdf_path:
+        raise HTTPException(
+            503, "Não foi possível converter o DOCX. Verifique o LibreOffice."
+        )
+    return Path(pdf_path)
+
+
+def _classify_section(title: str, sample: str) -> list[str]:
+    """Gemma 3 via CrewAI: só é chamado quando o título da seção é desconhecido."""
+    from crewai import Agent, Crew, Task
+    from ai.agents import VISION_LLM
+    from resume_engine.layout_extractor import SECTION_KEYS
+
+    try:
+        agent = Agent(
+            role="Classificador de seções de currículo",
+            goal="Dizer que tipo de informação uma seção de currículo contém.",
+            backstory="Você conhece a estrutura de currículos.",
+            llm=VISION_LLM,
+            use_system_prompt=False,
+            verbose=False,
+            allow_delegation=False,
+        )
+        task = Task(
+            description=(
+                f"Título da seção: {title}\nTrecho do conteúdo:\n{sample[:600]}\n\n"
+                f"Escolha as categorias aplicáveis desta lista: {', '.join(SECTION_KEYS)}.\n"
+                "Responda apenas com os nomes escolhidos, separados por vírgula, ou 'nenhuma'."
+            ),
+            expected_output="Nomes de categorias separados por vírgula.",
+            agent=agent,
+        )
+        answer = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).lower()
+    except Exception as e:
+        print(f"[AVISO] Não foi possível classificar a seção '{title}': {e}", flush=True)
+        return []
+    return [key for key in SECTION_KEYS if re.search(rf"\b{key}\b", answer)]
+
+
+@router.post("/analyze-style")
+def analyze_style(file: UploadFile = File(...)):
+    """Mede o layout do currículo enviado (PDF ou DOCX) e devolve um STYLE."""
+    from resume_engine.layout_extractor import extract_layout, style_from_layout
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        pdf_path = _save_upload_as_pdf(file, Path(tmp_dir))
+        try:
+            layout = extract_layout(pdf_path, classify=_classify_section)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    style = style_from_layout(layout, name=Path(file.filename).stem[:60])
+    summary = "\n".join(
+        f"{s['title']} → {', '.join(s['keys']) or 'não reconhecida'}" for s in layout["sections"]
+    )
+    return {"style": style, "visual_analysis": f"{style['description']}\n{summary}"}
+
+
+# =============================================================================
+# AI: Persistência de modelos inferidos
+# =============================================================================
+
+
+def _dict_to_python_source(d: dict) -> str:
+    """
+    Converte um dict para código Python válido (True/False/None em maiúsculo),
+    preservando strings UTF-8 intactas. Diferente de json.dumps (que gera
+    'false'/'true'/'null') e de pprint.pformat (que quebra em casos de
+    caracteres especiais), o repr() garante Python válido em qualquer caso.
+    """
+    lines = ["{"]
+    for key, value in d.items():
+        lines.append(f"    {key!r}: {value!r},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+@router.post("/save-style")
+def save_style(payload: dict):
+    """
+    Salva um STYLE como um novo arquivo .py em models/.
+    O modelo aparece automaticamente no dropdown do frontend.
+    """
+    style = payload.get("style")
+    model_id = (payload.get("model_id") or "").strip()
+
+    if not style or not model_id:
+        raise HTTPException(400, "Campos 'style' e 'model_id' são obrigatórios.")
+
+    if not re.match(r"^[a-zA-Z0-9_]+$", model_id):
+        raise HTTPException(
+            400, "model_id deve conter apenas letras, números e underscore."
+        )
+
+    dest = MODELS_DIR / f"{model_id}.py"
+    if dest.exists():
+        raise HTTPException(409, f"Já existe um modelo com id '{model_id}'.")
+
+    # Gera código Python válido usando repr() — NUNCA gera false/true/null
+    content = (
+        '"""\n'
+        f"Modelo de currículo gerado por IA: {style.get('name', model_id)}\n"
+        '"""\n\n'
+        "STYLE = " + _dict_to_python_source(style) + "\n"
+    )
+    dest.write_text(content, encoding="utf-8")
+
+    return {"ok": True, "model_id": model_id, "path": str(dest)}
+
+
+# =============================================================================
+# Geração de currículo
+# =============================================================================
+
+
 @router.get("/templates")
 def get_templates():
     return list_models()
@@ -280,15 +600,12 @@ def generate_resume(model_id: str = "classico", db: Session = Depends(get_db)):
     profile = _require_profile(db)
     resumes_dir = get_resumes_dir()
 
-    # 1. Gera o DOCX
     docx_path = resumes_dir / f"curriculo-{model_id}.docx"
     doc = build_resume(profile, model_id=model_id)
     doc.save(str(docx_path))
 
-    # 2. Converte o MESMO DOCX para PDF (garante visual idêntico)
     pdf_path = convert_docx_to_pdf(docx_path, resumes_dir)
 
-    # 3. ATS checks
     docx_ats = check_resume_docx(docx_path, profile)
     pdf_ats = check_resume_pdf(pdf_path, profile) if pdf_path else None
 

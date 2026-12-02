@@ -98,11 +98,10 @@ def _add_title_line(doc: Document, bold_part: str, muted_part: str, style: dict)
 
 def build_resume(profile, model_id: str = "classico") -> Document:
     style = get_style(model_id)
+    if "layout" in style:  # modelo importado
+        from .layout_builder import build_from_layout
+        return build_from_layout(profile, style)
     doc = Document()
-    _set_margins(doc)
-    _set_default_style(doc, style["font"], style["body_size"])
-
-    _add_header(doc, profile, style)
 
     if profile.headline:
         _add_section_header(doc, "Objetivo Profissional", style)

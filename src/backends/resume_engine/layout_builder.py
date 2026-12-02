@@ -1,0 +1,857 @@
+"""
+Desenha o currículo (DOCX) a partir do layout medido pelo layout_extractor.
+"""
+
+import base64
+import io
+import re
+
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.opc.constants import RELATIONSHIP_TYPE
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor
+
+from types import SimpleNamespace
+
+from .builder import _format_date, _format_range
+
+ALIGN = {
+    "left": WD_ALIGN_PARAGRAPH.LEFT,
+    "center": WD_ALIGN_PARAGRAPH.CENTER,
+    "justify": WD_ALIGN_PARAGRAPH.JUSTIFY,
+}
+DEFAULT_TITLES = {
+    "summary": "Resumo", "objective": "Objetivo", "experience": "Experiência",
+    "projects": "Projetos", "education": "Formação", "courses": "Cursos",
+    "skills": "Habilidades", "languages": "Idiomas",
+}
+LANGUAGE_CATEGORY = re.compile(r"idioma|l[ií]ngua|language", re.I)
+
+
+# ---------------------------------------------------------------- fontes
+
+SCRIPT_FONT = re.compile(r"script|cochocib|brush|hand|cursive|calligra|signature", re.I)
+SERIF_FONT = re.compile(
+    r"perpetua|times|georgia|garamond|cambria|antiqua|palatino|minion|serif|didot|baskerville|bodoni|"
+    r"playfair|merriweather|caslon|rockwell|constantia|bell mt|elephant|lora|bitter", re.I
+)
+MONO_FONT = re.compile(r"mono|courier|consol|code", re.I)
+# fontes que existem em qualquer Windows com Office; usadas quando não dá para listar as instaladas
+CORE_FONTS = {
+    "arial", "arial black", "arial narrow", "calibri", "cambria", "candara", "comic sans ms", "consolas",
+    "constantia", "corbel", "courier new", "franklin gothic book", "garamond", "georgia", "impact",
+    "lucida sans", "lucida sans unicode", "palatino linotype", "book antiqua", "segoe ui", "segoe script",
+    "tahoma", "times new roman", "trebuchet ms", "verdana", "century gothic", "gill sans mt", "symbol",
+}
+_INSTALLED: set | None = None
+
+
+def _installed_fonts() -> set:
+    """Famílias de fonte instaladas neste computador (vazio se não der para listar)."""
+    global _INSTALLED
+    if _INSTALLED is not None:
+        return _INSTALLED
+    names: set[str] = set()
+    try:
+        import winreg  # Windows
+
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as key:
+                    for i in range(winreg.QueryInfoKey(key)[1]):
+                        names.add(re.sub(r"\s*\((TrueType|OpenType)\)$", "", winreg.EnumValue(key, i)[0]).lower())
+            except OSError:
+                pass
+    except ImportError:
+        try:
+            import subprocess
+
+            out = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, timeout=10).stdout
+            names = {f.strip().lower() for line in out.splitlines() for f in line.split(",")}
+        except Exception:
+            pass
+    _INSTALLED = names
+    return names
+
+
+def _safe_font(name: str) -> str:
+    """Mantém a fonte do modelo se ela existir aqui; senão troca por uma parecida (o LibreOffice cairia em serifada)."""
+    if not name:
+        return name
+    lower = name.lower()
+    installed = _installed_fonts()
+    if lower in CORE_FONTS or any(n == lower or n.startswith(lower + " ") for n in installed):
+        return name
+    if SCRIPT_FONT.search(name):
+        return "Segoe Script"
+    if MONO_FONT.search(name):
+        return "Courier New"
+    if SERIF_FONT.search(name) and "sans" not in lower:
+        return "Georgia"
+    return "Calibri" if "aptos" in lower else "Arial"
+
+
+# ---------------------------------------------------------------- primitivas
+
+def _el(tag: str, **attrs):
+    element = OxmlElement(f"w:{tag}")
+    for key, value in attrs.items():
+        element.set(qn(f"w:{key}"), str(value))
+    return element
+
+
+def _twips(points: float) -> int:
+    return int(round(points * 20))
+
+
+def _para(box, align="left", before=0, after=0, pitch=None, indent=0, hanging=0, right=0):
+    p = box.add_paragraph()
+    p.alignment = ALIGN[align]
+    f = p.paragraph_format
+    f.space_before, f.space_after = Pt(max(before, 0)), Pt(max(after, 0))
+    if pitch:
+        f.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
+        f.line_spacing = Pt(pitch)
+    if indent or hanging:
+        f.left_indent = Pt(indent + hanging)
+        f.first_line_indent = Pt(-hanging)
+    if right:
+        f.right_indent = Pt(right)
+    return p
+
+
+def _run(p, text, fmt, **override):
+    s = {**fmt, **override}
+    run = p.add_run(text)
+    font = run.font
+    if s.get("font"):
+        family = _safe_font(s["font"])
+        font.name = family
+        rfonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+        for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
+            rfonts.set(qn(f"w:{attr}"), family)
+    if s.get("size"):
+        font.size = Pt(s["size"])
+    run.bold = bool(s.get("bold"))
+    run.italic = bool(s.get("italic"))
+    run.underline = bool(s.get("underline"))
+    if s.get("color"):
+        font.color.rgb = RGBColor.from_string(s["color"].lstrip("#").upper())
+    return run
+
+
+def _link(p, url, text, fmt, **override):
+    target = url if re.match(r"^(https?|mailto):", url) else f"https://{url}"
+    rel = p.part.relate_to(target, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+    anchor = OxmlElement("w:hyperlink")
+    anchor.set(qn("r:id"), rel)
+    run = _run(p, text, fmt, **override)
+    anchor.append(run._r)
+    p._p.append(anchor)
+
+
+def _border(p, side: str, rule: dict, space=1):
+    pPr = p._p.get_or_add_pPr()
+    borders = pPr.find(qn("w:pBdr"))
+    if borders is None:
+        borders = _el("pBdr")
+        # a ordem dos elementos importa para o Word
+        pPr.insert_element_before(
+            borders, "w:shd", "w:tabs", "w:suppressAutoHyphens", "w:spacing", "w:ind",
+            "w:jc", "w:rPr", "w:sectPr", "w:pPrChange",
+        )
+    borders.append(_el(
+        side, val="single", sz=max(2, int(round(rule["width"] * 8))),
+        space=int(space), color=rule["color"].lstrip("#"),
+    ))
+    order = ["top", "left", "bottom", "right"]
+    borders[:] = sorted(borders, key=lambda e: order.index(e.tag.split("}")[1]))
+
+
+# ---------------------------------------------------------------- cabeçalho
+
+def _add_name(box, profile, layout, width):
+    style = layout["name"]
+    before = style["top"] if layout["columns"] else 0
+    line = style["line"]
+    right = max(width - line["length"], 0) if line and style["align"] == "left" else 0
+    p = _para(box, style["align"], before=before * 0.9, after=4, right=right)
+    text = profile.full_name or ""
+    text = text.upper() if style["uppercase"] else text
+    # nomes longos não podem quebrar em várias linhas gigantes: reduz a fonte até caber (no máximo 45%)
+    per_char = 0.72 if text.isupper() else 0.58
+    needed = len(text) * style["size"] * per_char * (1.06 if style.get("bold") else 1)
+    available = width - right
+    if needed > available > 0:
+        style = {**style, "size": round(max(style["size"] * available / needed, style["size"] * 0.55), 1)}
+    _run(p, text, style)
+    if line:
+        _border(p, "bottom", line, space=4)
+
+
+def _template_keys(layout) -> set:
+    return {k for s in layout["sections"] for k in s["keys"]}
+
+
+def _add_headline(box, profile, layout, cell_left=0, cell_width=0):
+    style = layout["headline"]
+    if not profile.headline:
+        return
+    if style is None and "objective" in _template_keys(layout):
+        return  # o texto já aparece na seção de objetivo
+    contact = layout["contact"]
+    below_contact = style and contact and style["top"] > contact["top"]
+    style = style or {**layout["heading"], "size": layout["heading"]["size"] - 2, "align": "left",
+                      "prefix": "", "uppercase": False, "box": None}
+    indent = right = 0
+    if style["box"] and cell_width:
+        indent = max(style["box"]["x0"] - cell_left, 0)
+        right = max(cell_left + cell_width - style["box"]["x1"], 0)
+    before = 14 if below_contact else 8
+    if layout["headline"] and not contact and not layout["columns"]:
+        name = layout["name"]  # sem contato no cabeçalho: usa a distância medida abaixo do nome
+        before = min(max(style["top"] - (name["top"] + name["size"] * 1.2), 2), 40)
+    p = _para(box, style["align"], before=before, after=4)
+    if style["box"]:
+        p.paragraph_format.left_indent, p.paragraph_format.right_indent = Pt(indent), Pt(right)
+        for side in ("top", "left", "bottom", "right"):
+            _border(p, side, {"color": style["box"]["color"], "width": 1}, space=3)
+    text = profile.headline.upper() if style["uppercase"] else profile.headline
+    _run(p, style["prefix"] + text, style)
+
+
+def _contact_values(profile) -> dict:
+    values = {
+        "location": [" - ".join(v for v in (profile.city, profile.state) if v)],
+        "phone": [profile.phone], "email": [profile.email],
+        "linkedin": [], "github": [], "link": [],
+    }
+    for item in profile.links or []:
+        url = item.url or ""
+        kind = "linkedin" if "linkedin" in url.lower() else "github" if "github" in url.lower() else "link"
+        values[kind].append(url)
+    return {kind: [v for v in found if v] for kind, found in values.items()}
+
+
+def _add_contact(box, profile, layout):
+    style = layout["contact"] or {
+        **layout["heading"], "size": 10, "bold": False, "lines": [["location"], ["phone", "email"]],
+        "icons": {}, "link_color": "#0563c1", "link_underline": True, "show_scheme": True,
+        "pitch": 14, "position": "stack", "top": 0,
+    }
+    values = _contact_values(profile)
+    rows = [[(kind, values[kind].pop(0)) for kind in kinds if values[kind]] for kinds in style["lines"]]
+    rows += [[(kind, value)] for kind, found in values.items() for value in found]
+    first = True
+    cols = layout["columns"]
+    origin = cols["right"]["x0"] if cols and style["position"] == "right" else layout["page"]["left"]
+    # mesma coluna de texto para todas as linhas, com folga depois do maior ícone
+    text_x = max((max(i["text_x"], i["x"] + i["size"] + 4) for i in style["icons"].values()), default=origin)
+    for row in filter(None, rows):
+        before = style["top"] * 0.9 if first and style["position"] == "right" else (6 if first else 0)
+        p = _para(box, before=before, pitch=style["pitch"])
+        first = False
+        icon = style["icons"].get(row[0][0])
+        if icon:
+            image = io.BytesIO(base64.b64decode(icon["png"]))
+            # recuo deslocado: o ícone fica em "x" e o texto após a tabulação em "text_x"
+            p.paragraph_format.left_indent = Pt(text_x - origin)
+            p.paragraph_format.first_line_indent = Pt(icon["x"] - text_x)
+            p.add_run().add_picture(image, width=Pt(icon["size"]))
+            _run(p, "\t", style)
+        elif style["icons"]:
+            p.paragraph_format.left_indent = Pt(max(text_x - origin, 0))
+        for position, (kind, value) in enumerate(row):
+            if position:
+                _run(p, "  •  ", style)
+            if kind in ("linkedin", "github", "link"):
+                shown = value if style["show_scheme"] else re.sub(r"^https?://(www\.)?", "", value).rstrip("/")
+                _link(p, value, shown, style, color=style["link_color"], underline=style["link_underline"])
+            else:
+                _run(p, value, style)
+
+
+# ---------------------------------------------------------------- seções
+
+def _leading(body) -> float:
+    """Folga que a altura de linha do corpo já acrescenta acima do primeiro texto."""
+    return max(body.get("pitch", 0) - body.get("size", 10) * 1.22, 0)
+
+
+def _heading(box, section, layout, first_before=None, bleed=False):
+    title, gaps = section["title"], section.get("gaps", {})
+    style = layout["heading"]
+    separator = section["rule"] if "rule" in section else style["separator"]
+    if separator:
+        # a própria linha ocupa alguns pontos, descontados do espaço medido
+        line = _para(box, before=gaps.get("rule_before", separator["gap"] * 0.5) - 3)
+        _run(line, " ", {"size": 2})
+        _border(line, "bottom", separator, space=1)
+        if bleed and "x0" in separator and not layout["columns"]:
+            # a régua do modelo pode começar fora da margem do texto (ex.: sangrando até a borda)
+            page = layout["page"]
+            line.paragraph_format.left_indent = Pt(separator["x0"] - page["left"])
+            line.paragraph_format.right_indent = Pt(page["width"] - page["right"] - separator["x1"])
+        before = gaps.get("before", separator["gap"])
+    else:
+        before = gaps.get("before", first_before if first_before is not None else style["space_before"])
+    after = gaps.get("after", style["space_after"]) - _leading(section["body"])
+    if style["line_below"]:
+        after -= style["line_below"]["width"] + 1
+    p = _para(box, style["align"], before=before, after=after)
+    p.paragraph_format.keep_with_next = True
+    _run(p, title, style)
+    if style["line_below"]:
+        _border(p, "bottom", style["line_below"], space=1)
+
+
+def _text_para(box, body, bullet="", indent=None, **extra):
+    indent = body.get("indent", 0) if indent is None else indent
+    hanging = body.get("size", 10) * 1.5 if bullet else 0
+    p = _para(box, "justify" if body.get("justify") else "left", pitch=body.get("pitch"),
+              indent=indent, hanging=hanging, **extra)
+    if bullet:
+        _run(p, f"{bullet}\t", body, bold=False, italic=False)
+        p.paragraph_format.tab_stops.add_tab_stop(Pt(indent + hanging))
+    return p
+
+
+def _description(box, text, body):
+    for line in (text or "").split("\n"):
+        cleaned = line.strip().lstrip("•-–*⇨ ").strip()
+        if not cleaned:
+            continue
+        label = re.match(r"^(Tecnologias[^:]{0,20}:)(.*)$", cleaned)
+        p = _text_para(box, body, body.get("bullet", ""))
+        if label:
+            _run(p, label.group(1), body, italic=False)
+            _run(p, label.group(2), body, italic=True)
+        else:
+            _run(p, cleaned, body)
+
+
+def _entry(box, section, title, date, description, link, location, first):
+    body, fmt = section["body"], section["format"]
+    style = fmt.get("title") or {**body, "bold": True, "uppercase": False, "bullet": "", "suffix": ""}
+    p = _text_para(box, {**body, "justify": False}, style["bullet"], indent=0,
+                   before=0 if first else fmt.get("entry_gap", 4))
+    p.paragraph_format.keep_with_next = True
+    if style["uppercase"]:
+        title = title.upper()
+    if date and fmt.get("date_first"):
+        title = f"{date} – {title}"
+    if date and not fmt.get("date_first"):
+        _run(p, title, style)
+        _run(p, f" ({date})", body, bold=False, italic=False)
+        _run(p, style["suffix"], style)
+    else:
+        _run(p, title + style["suffix"], style)
+    if link and fmt.get("link_mode") != "line":
+        _run(p, " | ", body, bold=False)
+        label = "GitHub" if "github" in link.lower() else "Demo"
+        _link(p, link, label, style, color=fmt.get("link_color"), underline=True, bold=False)
+    if location:
+        _run(_text_para(box, body, indent=body.get("indent", 0)), location, body, italic=True)
+    _description(box, description, body)
+    if link and fmt.get("link_mode") == "line":
+        p = _text_para(box, body, indent=body.get("indent", 0), before=body.get("pitch", 12) * 0.7)
+        _run(p, "LINK: (", body, bold=True, italic=False)
+        _link(p, link, link, body, color=fmt.get("link_color"), underline=True, bold=True, italic=False)
+        _run(p, ")", body, bold=True, italic=False)
+
+
+def _head_entry(box, section, values, description, first):
+    """Entrada cujo cabeçalho tem várias linhas (ex.: empresa / cargo / datas), como no modelo."""
+    head = section["format"]["head"]
+    started = False
+    for line in head["lines"]:
+        pieces = [(part, values[part["kind"]]) for part in line["parts"] if values.get(part["kind"])]
+        if not pieces:
+            continue
+        p = _para(box, "left", before=0 if first or started else head["gap"], pitch=line["pitch"])
+        p.paragraph_format.keep_with_next = True
+        started = True
+        for position, (part, text) in enumerate(pieces):
+            if position:
+                _run(p, part["sep"], line["fmt"])
+            _run(p, text.upper() if line["fmt"]["uppercase"] else text, line["fmt"])
+    _description(box, description, section["body"])
+
+
+def _years(start, end, current, sep=" - ") -> str:
+    first = str(start.year) if start else ""
+    last = "Atual" if current else (str(end.year) if end else "")
+    return sep.join(dict.fromkeys(v for v in (first, last) if v))
+
+
+def _range(item, sep) -> str:
+    if not item.start_date:
+        return _format_date(item.end_date)
+    current = getattr(item, "is_current", False)
+    if not item.end_date and not current:
+        return _format_date(item.start_date)
+    return _format_range(item.start_date, item.end_date, current, sep)
+
+
+def _labelled(box, section, key, items):
+    body, fmt = section["body"], section["format"]
+    p = _text_para(box, {**body, "justify": False}, body.get("bullet", ""), indent=0)
+    label = fmt.get("labels", {}).get(key)
+    if label:
+        _run(p, label["text"], body, bold=False, underline=label["underline"])
+        _run(p, ": ", body, bold=False)
+    _run(p, ", ".join(items), body, bold=True)
+    _run(p, ".", body)
+
+
+def _render(box, key, profile, section, has_languages, width, first):
+    body, fmt = section["body"], section["format"]
+    skills = list(profile.skills or [])
+    languages = [s.name for s in skills if LANGUAGE_CATEGORY.search(s.category or "")]
+
+    head = fmt.get("head")
+    date_style = (head or {}).get("date", {})
+
+    def when(item, one_date=False):
+        if one_date:
+            return _format_date(item.start_date)
+        if date_style.get("years_only"):
+            return _years(item.start_date, item.end_date, getattr(item, "is_current", False), date_style["sep"])
+        return _range(item, date_style.get("sep", " – "))
+
+    if key == "summary":
+        _description(box, profile.summary, body)
+
+    elif key == "objective":
+        if section.get("use_summary"):
+            _description(box, profile.summary, body)
+        else:
+            _run(_text_para(box, body), profile.headline, body)
+
+    elif key == "contact":
+        values = _contact_values(profile)
+        rows = [[(k, values[k].pop(0)) for k in kinds if values[k]] for kinds in fmt.get("contact_lines", [])]
+        rows += [[(k, v)] for k, found in values.items() for v in found]
+        for row in filter(None, rows):
+            p = _text_para(box, {**body, "justify": False}, indent=0)
+            for position, (kind, value) in enumerate(row):
+                if position:
+                    _run(p, "  •  ", body)
+                if kind in ("linkedin", "github", "link"):
+                    _link(p, value, re.sub(r"^https?://", "", value).rstrip("/"), body, underline=False)
+                else:
+                    _run(p, value, body)
+
+    elif key == "experience" and head:
+        for index, exp in enumerate(profile.experiences):
+            _head_entry(box, section, {"A": exp.role, "B": exp.company, "date": when(exp)}, exp.description,
+                        first and index == 0)
+
+    elif key == "projects" and head:
+        for index, proj in enumerate(profile.projects):
+            _head_entry(box, section, {"A": proj.name, "date": when(proj, True)}, proj.description, first and index == 0)
+
+    elif key == "education" and head:
+        for index, edu in enumerate(profile.educations):
+            course = f"{edu.degree} em {edu.field_of_study}" if edu.field_of_study else edu.degree
+            _head_entry(box, section, {"A": course, "B": edu.institution, "date": when(edu)}, "", first and index == 0)
+
+    elif key == "courses" and head:
+        for index, course in enumerate(profile.courses):
+            done = course.completion_date
+            _head_entry(box, section, {"A": course.name, "B": course.institution, "date": str(done.year) if done else ""},
+                        "", first and index == 0)
+
+    elif key == "experience":
+        for index, exp in enumerate(profile.experiences):
+            title = " | ".join(v for v in (exp.role, exp.company) if v)
+            _entry(box, section, title, _range(exp, " – "), exp.description, None, exp.location, first and index == 0)
+
+    elif key == "projects":
+        for index, proj in enumerate(profile.projects):
+            date = _format_date(proj.start_date) if fmt.get("date_first") else ""
+            _entry(box, section, proj.name, date, proj.description, proj.link, None, first and index == 0)
+
+    elif key == "education":
+        for edu in profile.educations:
+            course = f"{edu.degree} em {edu.field_of_study}" if edu.field_of_study else edu.degree
+            p = _text_para(box, {**body, "justify": False}, body.get("bullet", ""), indent=0)
+            if fmt.get("date_first"):
+                dates = _years(edu.start_date, edu.end_date, edu.is_current) if fmt.get("years_only") \
+                    else _range(edu, " – ")
+                _run(p, f"{dates}: ", body, italic=fmt.get("date_italic"))
+                _run(p, f"{edu.institution} - {course}", body, italic=False)
+            else:
+                _run(p, course, body, bold=True)
+                _run(p, f" | {edu.institution} – {_range(edu, ' – ')}", body, bold=False)
+
+    elif key == "courses":
+        for course in profile.courses:
+            p = _text_para(box, {**body, "justify": False}, body.get("bullet", ""), indent=0,
+                           after=3 if fmt.get("date_first") else 0)
+            done = course.completion_date
+            if fmt.get("date_first"):
+                lead = ": ".join(v for v in (str(done.year) if done else "", (course.institution or "").upper()) if v)
+                _run(p, lead, body, italic=fmt.get("date_italic"))
+                _run(p, f" - {course.name}" if lead else course.name, body, italic=False)
+            else:
+                label = fmt.get("labels", {}).get("courses")
+                if label:
+                    _run(p, label["text"], body, bold=False, underline=label["underline"])
+                    _run(p, ": ", body, bold=False)
+                _run(p, course.name, body, bold=True)
+                meta = ", ".join(v for v in (course.institution, str(done.year) if done else "") if v)
+                if meta:
+                    _run(p, f" – {meta}.", body, bold=False)
+
+    elif key == "languages" and languages:
+        if fmt.get("grid") and not fmt.get("labels", {}).get("languages"):
+            for start in range(0, len(languages), 2):
+                p = _text_para(box, {**body, "justify": False}, indent=0)
+                p.paragraph_format.tab_stops.add_tab_stop(Pt(width * 0.56))
+                for position, language in enumerate(languages[start:start + 2]):
+                    if position:
+                        _run(p, "\t", body)
+                    name, separator, level = language.partition(" - ")
+                    _run(p, name, body, bold=bool(separator), italic=False)
+                    _run(p, separator + level, body, italic=False)
+        else:
+            _labelled(box, section, "languages", languages)
+
+    elif key == "skills":
+        groups: dict[str, list[str]] = {}
+        for skill in skills:
+            if has_languages and LANGUAGE_CATEGORY.search(skill.category or ""):
+                continue
+            groups.setdefault(skill.category or "Geral", []).append(skill.name)
+        if not groups:
+            return
+        mode = fmt.get("list_mode", "inline")
+        if mode == "columns":
+            _skill_columns(box, groups, body, width)
+        elif fmt.get("labels", {}).get("skills"):
+            _labelled(box, section, "skills", [n for names in groups.values() for n in names])
+        elif mode == "list":
+            for name in (n for names in groups.values() for n in names):
+                _run(_text_para(box, body, body.get("bullet") or "-"), name, body)
+        else:
+            for category, names in groups.items():
+                p = _text_para(box, {**body, "justify": False}, indent=0)
+                _run(p, f"{category}: ", body, bold=True)
+                _run(p, ", ".join(names), body)
+
+
+def _skill_columns(box, groups, body, width):
+    """Duas colunas feitas com tabulação (tabela aninhada impede a quebra de página)."""
+    items = list(groups.items())
+    if len(items) == 1:
+        category, names = items[0]
+        half = (len(names) + 1) // 2
+        stacks = [[(category, True), *((n, False) for n in names[:half])],
+                  [("", True), *((n, False) for n in names[half:])]]
+    else:
+        stacks = [[], []]
+        for category, names in sorted(items, key=lambda e: -len(e[1])):
+            target = min(stacks, key=len)
+            target += [(category, True), *((n, False) for n in names)]
+    starts = (width * 0.08, width * 0.58)
+    for row in range(max(len(s) for s in stacks)):
+        p = _para(box, pitch=body.get("pitch"))
+        for position, stack in enumerate(stacks):
+            if row >= len(stack):
+                continue
+            text, is_title = stack[row]
+            p.paragraph_format.tab_stops.add_tab_stop(Pt(starts[position]))
+            _run(p, "\t", body)
+            marker = "" if is_title else f"{body.get('bullet') or '-'}  "
+            _run(p, marker + text, body, bold=is_title, italic=False)
+
+
+def _has_data(key, profile) -> bool:
+    skills = list(profile.skills or [])
+    return bool({
+        "summary": profile.summary, "objective": profile.headline or profile.summary,
+        "contact": [v for v in (profile.phone, profile.email, profile.city) if v] or list(profile.links or []),
+        "experience": profile.experiences, "projects": profile.projects,
+        "education": profile.educations, "courses": profile.courses,
+        "skills": skills,
+        "languages": [s for s in skills if LANGUAGE_CATEGORY.search(s.category or "")],
+    }[key])
+
+
+def _plan_sections(profile, layout) -> list[dict]:
+    """Distribui os dados do perfil nas seções do modelo, sem repetir nem perder nada."""
+    template_keys = _template_keys(layout)
+    used: set[str] = set()
+    planned = []
+    for section in layout["sections"]:
+        keys = list(section["keys"])
+        if "experience" in keys and "projects" not in template_keys:
+            keys.append("projects")
+        keys = [k for k in keys if k not in used and _has_data(k, profile)]
+        use_summary = False
+        if "objective" in keys and "summary" not in template_keys and profile.summary:
+            use_summary = True  # o modelo só tem "Objetivo": ele recebe o resumo do perfil
+            used.add("summary")
+        used.update(keys)
+        if keys:
+            title = DEFAULT_TITLES[keys[0]] if layout.get("fallback") else section["title"]
+            planned.append({**section, "title": title, "keys": keys, "use_summary": use_summary})
+
+    in_header = {"objective"} if "objective" not in template_keys else set()
+    if "languages" not in template_keys:
+        in_header.add("languages")  # aparecem junto das habilidades
+    model = max(layout["sections"], key=lambda s: len(s["keys"]))
+    model = {k: v for k, v in model.items() if k not in ("rule", "row", "span", "cols", "x", "use_summary")}
+    column = "left" if layout["columns"] else "main"
+    for key in DEFAULT_TITLES:
+        if key not in used and key not in in_header and _has_data(key, profile):
+            title = DEFAULT_TITLES[key]
+            if layout["sections"][0]["title"].isupper():
+                title = title.upper()
+            planned.append({**model, "title": title, "keys": [key], "column": column, "gaps": {}})
+    return planned
+
+
+def _add_sections(box, profile, layout, sections, width, first_before=None, bleed=False):
+    has_languages = any("languages" in s["keys"] for s in sections)
+    for index, section in enumerate(sections):
+        _heading(box, section, layout, first_before if index == 0 else None, bleed=bleed)
+        for position, key in enumerate(section["keys"]):
+            _render(box, key, profile, section, has_languages, width, position == 0)
+
+
+ENTRY_ATTR = {"experience": "experiences", "projects": "projects", "education": "educations", "courses": "courses"}
+
+
+class _One:
+    """Perfil com um único item de uma lista (para pôr cada entrada na sua célula)."""
+
+    def __init__(self, profile, attr, item):
+        self._profile, self._attr, self._item = profile, attr, item
+
+    def __getattr__(self, name):
+        return [self._item] if name == self._attr else getattr(self._profile, name)
+
+
+def _table(doc, widths, pads):
+    table = doc.add_table(rows=1, cols=len(widths))
+    table.autofit = False
+    table._tbl.tblPr.insert_element_before(
+        _el("tblInd", w=0, type="dxa"), "w:tblBorders", "w:shd", "w:tblLayout", "w:tblCellMar", "w:tblLook"
+    )
+    for grid, width in zip(table._tbl.tblGrid.findall(qn("w:gridCol")), widths):
+        grid.set(qn("w:w"), str(_twips(width)))
+    for cell, width, pad in zip(table.rows[0].cells, widths, pads):
+        _cell_setup(cell, width, *pad)
+    return table
+
+
+def _finish_table(doc, table):
+    for row in table.rows:
+        for cell in row.cells:
+            _drop_first_empty(cell)
+    for element in list(table._tbl.iter(qn("w:keepNext"))):  # impede a quebra de página dentro da célula
+        element.getparent().remove(element)
+
+
+def _add_grid(doc, profile, layout, sections):
+    """Modelos com seções lado a lado e entradas em várias colunas."""
+    page = layout["page"]
+    left, right = page["left"], page["width"] - page["right"]
+    has_languages = any("languages" in s["keys"] for s in sections)
+    i = 0
+    while i < len(sections):
+        group = [sections[i]]
+        row = sections[i].get("row")
+        while row is not None and i + len(group) < len(sections) and sections[i + len(group)].get("row") == row:
+            group.append(sections[i + len(group)])
+        i += len(group)
+
+        if len(group) > 1:
+            starts = [max(s["span"][0], left) for s in group]
+            widths = [b - a for a, b in zip(starts, starts[1:] + [right])]
+            widths[0] += starts[0] - left
+            pads = [(starts[0] - left if n == 0 else 0, 8) for n in range(len(group))]
+            table = _table(doc, widths, pads)
+            for cell, section, width in zip(table.rows[0].cells, group, widths):
+                _heading(cell, section, layout)
+                for position, key in enumerate(section["keys"]):
+                    _render(cell, key, profile, section, has_languages, width, position == 0)
+            _finish_table(doc, table)
+            continue
+
+        section = group[0]
+        _heading(doc, section, layout, bleed=True)
+        keys = section["keys"]
+        cols = section.get("cols") or []
+        if len(cols) > 1 and keys[0] in ENTRY_ATTR:
+            items = [(k, item) for k in keys if k in ENTRY_ATTR for item in getattr(profile, ENTRY_ATTR[k]) or []]
+            starts = [max(c, left) for c in cols]
+            widths = [b - a for a, b in zip(starts, starts[1:] + [right])]
+            widths[0] += starts[0] - left
+            rows = -(-len(items) // len(cols))
+            table = _table(doc, widths, [(starts[0] - left if n == 0 else 0, 8) for n in range(len(cols))])
+            for _ in range(rows - 1):
+                table.add_row()
+            for r, row_cells in enumerate(table.rows):
+                for c, cell in enumerate(row_cells.cells):
+                    if r:
+                        _cell_setup(cell, widths[c], starts[0] - left if c == 0 else 0, 8)
+            for index, (key, item) in enumerate(items):
+                r, c = divmod(index, len(cols))
+                _render(table.cell(r, c), key, _One(profile, ENTRY_ATTR[key], item), section, has_languages,
+                        widths[c], r == 0)
+            _finish_table(doc, table)
+        else:
+            for position, key in enumerate(keys):
+                _render(doc, key, profile, section, has_languages, right - left, position == 0)
+
+
+# ---------------------------------------------------------------- página
+
+def _drop_first_empty(cell):
+    first = cell.paragraphs[0]
+    if len(cell._tc.findall(qn("w:p"))) > 1 and not first.text and not first._p.findall(qn("w:r")):
+        cell._tc.remove(first._p)
+
+
+def _cell_setup(cell, width, left, right, fill=None, divider=None):
+    cell.width = Pt(width)
+    tcPr = cell._tc.get_or_add_tcPr()
+    if divider:
+        borders = _el("tcBorders")
+        borders.append(_el("right", val="single", sz=6, space=0, color=divider.lstrip("#")))
+        tcPr.append(borders)
+    if fill:
+        tcPr.append(_el("shd", val="clear", color="auto", fill=fill.lstrip("#")))
+    margins = _el("tcMar")
+    for side, value in (("top", 0), ("left", left), ("bottom", 0), ("right", right)):
+        margins.append(_el(side, w=_twips(value), type="dxa"))
+    tcPr.append(margins)
+
+
+def _row_height(row, points):
+    row._tr.get_or_add_trPr().append(_el("trHeight", val=_twips(points), hRule="atLeast"))
+
+
+def _two_columns(doc, profile, layout):
+    page, cols, band = layout["page"], layout["columns"], layout["band"]
+    split = cols["split"]
+    widths = [split, page["width"] - split]
+    pads = [
+        (cols["left"]["x0"], max(split - cols["left"]["x1"] - 8, 8)),
+        (max(cols["right"]["x0"] - split, 6), max(page["width"] - cols["right"]["x1"] - 6, 6)),
+    ]
+    table = doc.add_table(rows=2, cols=2)
+    table.autofit = False
+    tblPr = table._tbl.tblPr
+    tblPr.insert_element_before(
+        _el("tblInd", w=0, type="dxa"), "w:tblBorders", "w:shd", "w:tblLayout", "w:tblCellMar", "w:tblLook"
+    )
+    for grid, width in zip(table._tbl.tblGrid.findall(qn("w:gridCol")), widths):
+        grid.set(qn("w:w"), str(_twips(width)))
+
+    for r, row in enumerate(table.rows):
+        for c, cell in enumerate(row.cells):
+            _cell_setup(
+                cell, widths[c], *pads[c],
+                fill=band["color"] if band and r == 0 else None,
+                divider=cols["divider"] if c == 0 else None,
+            )
+    header_height = band["height"] if band else layout["body_top"] - 10
+    _row_height(table.rows[0], header_height)
+    _row_height(table.rows[1], page["height"] - header_height - 40)
+
+    head_left, head_right = table.rows[0].cells
+    inner = [widths[i] - sum(pads[i]) for i in range(2)]
+    _add_name(head_left, profile, layout, inner[0])
+    _add_headline(head_left, profile, layout, pads[0][0], inner[0])
+    contact_cell = head_right if (layout["contact"] or {}).get("position") == "right" else head_left
+    if "contact" not in _template_keys(layout):
+        _add_contact(contact_cell, profile, layout)
+
+    sections = _plan_sections(profile, layout)
+    for c, column in enumerate(("left", "right")):
+        cell = table.rows[1].cells[c]
+        own = [s for s in sections if s["column"] == column]
+        _add_sections(cell, profile, layout, own, inner[c], first_before=6)
+    for row in table.rows:
+        for cell in row.cells:
+            if len(cell._tc.findall(qn("w:p"))) > 1:
+                _drop_first_empty(cell)
+
+    # "manter com o próximo" dentro da tabela impede a quebra de página no meio da coluna
+    for element in list(table._tbl.iter(qn("w:keepNext"))):
+        element.getparent().remove(element)
+
+    # o Word exige um parágrafo depois da tabela: deixa com altura mínima
+    tail = _para(doc)
+    tail.paragraph_format.line_spacing = Pt(1)
+    _run(tail, " ", {"size": 1})
+
+
+def _set_background(doc, color: str):
+    """Cor de fundo da página (o Word só mostra com displayBackgroundShape)."""
+    doc.element.insert(0, _el("background", color=color.lstrip("#")))
+    settings = doc.settings.element
+    settings.insert_element_before(
+        _el("displayBackgroundShape"),
+        "w:printPostScriptOverText", "w:printFractionalCharacterWidth", "w:printFormsData", "w:embedTrueTypeFonts",
+        "w:embedSystemFonts", "w:saveSubsetFonts", "w:saveFormsData", "w:mirrorMargins", "w:alignBordersAndEdges",
+        "w:bordersDoNotSurroundHeader", "w:bordersDoNotSurroundFooter", "w:gutterAtTop", "w:hideSpellingErrors",
+        "w:hideGrammaticalErrors", "w:activeWritingStyle", "w:proofState", "w:formsDesign", "w:attachedTemplate",
+        "w:linkStyles", "w:stylePaneFormatFilter", "w:stylePaneSortMethod", "w:documentType", "w:mailMerge",
+        "w:revisionView", "w:trackRevisions", "w:defaultTabStop", "w:characterSpacingControl", "w:compat",
+        "w:themeFontLang", "w:clrSchemeMapping", "w:decimalSymbol", "w:listSeparator",
+    )
+
+
+def build_from_layout(profile, style: dict):
+    layout = style["layout"]
+    page = layout["page"]
+    doc = Document()
+    normal = doc.styles["Normal"]
+    normal.font.name = _safe_font(style["font"])
+    normal.font.size = Pt(style["body_size"])
+    normal.paragraph_format.space_before = normal.paragraph_format.space_after = Pt(0)
+    normal.paragraph_format.line_spacing = 1.0
+    if layout.get("background"):
+        _set_background(doc, layout["background"])
+
+    section = doc.sections[0]
+    section.page_width, section.page_height = Pt(page["width"]), Pt(page["height"])
+    two = bool(layout["columns"])
+    # margens nunca negativas: formas que sangram para fora da página davam valores < 0
+    section.left_margin = Pt(0 if two else max(page["left"], 0))
+    section.right_margin = Pt(0 if two else max(page["right"], 0))
+    section.top_margin = Pt(0 if two else max(page["top"], 0))
+    section.bottom_margin = Pt(0 if two else max(page["bottom"], 0))
+    section.header_distance = section.footer_distance = Pt(0)
+
+    if two:
+        # primeira página sem margem no topo; as seguintes ganham um respiro
+        section.different_first_page_header_footer = True
+        first = section.first_page_header.paragraphs[0]
+        first.paragraph_format.line_spacing = Pt(1)
+        _run(first, " ", {"size": 1})
+        spacer = section.header.paragraphs[0]
+        spacer.paragraph_format.space_before = Pt(28)
+        _two_columns(doc, profile, layout)
+    else:
+        width = max(page["width"] - page["left"] - page["right"], 100)
+        _add_name(doc, profile, layout, width)
+        if "contact" not in _template_keys(layout):
+            _add_contact(doc, profile, layout)
+        _add_headline(doc, profile, layout)
+        sections = _plan_sections(profile, layout)
+        if layout.get("grid"):
+            _add_grid(doc, profile, layout, sections)
+            tail = _para(doc)  # o Word exige um parágrafo depois de uma tabela final
+            tail.paragraph_format.line_spacing = Pt(1)
+            _run(tail, " ", {"size": 1})
+        else:
+            _add_sections(doc, profile, layout, sections, width, bleed=True)
+    return doc
