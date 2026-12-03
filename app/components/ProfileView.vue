@@ -7,7 +7,6 @@ import CourseList from "./CourseList.vue";
 import SkillList from "./SkillList.vue";
 import LinkList from "./LinkList.vue";
 import ProjectList from "./ProjectList.vue";
-import ResumeModelUploader from "./ResumeModelUploader.vue";
 import ResumeGenerator from "./ResumeGenerator.vue";
 
 type Tab =
@@ -18,7 +17,6 @@ type Tab =
   | "projects"
   | "skills"
   | "links"
-  | "upload_model"
   | "resume";
 
 const active = ref<Tab>("personal");
@@ -31,7 +29,6 @@ const tabs: { key: Tab; label: string }[] = [
   { key: "projects", label: "Projetos" },
   { key: "skills", label: "Habilidades" },
   { key: "links", label: "Links" },
-  { key: "upload_model", label: "Importar Modelo" },
   { key: "resume", label: "Currículo" },
 ];
 </script>
@@ -39,12 +36,7 @@ const tabs: { key: Tab; label: string }[] = [
 <template>
   <div class="profile-view">
     <nav class="tabs">
-      <button
-        v-for="t in tabs"
-        :key="t.key"
-        :class="{ active: active === t.key }"
-        @click="active = t.key"
-      >
+      <button v-for="t in tabs" :key="t.key" :class="{ active: active === t.key }" @click="active = t.key">
         {{ t.label }}
       </button>
     </nav>
@@ -56,7 +48,6 @@ const tabs: { key: Tab; label: string }[] = [
       <ProjectList v-else-if="active === 'projects'" />
       <SkillList v-else-if="active === 'skills'" />
       <LinkList v-else-if="active === 'links'" />
-      <ResumeModelUploader v-else-if="active === 'upload_model'" />
       <ResumeGenerator v-else-if="active === 'resume'" />
     </section>
   </div>
