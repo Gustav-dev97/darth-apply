@@ -480,7 +480,7 @@ def _is_date(text: str) -> bool:
 
 def _head_spec(key: str, content: list[Line], breaks: set, body: dict) -> dict | None:
     """Cabeçalho de entrada com várias linhas (ex.: empresa / cargo / datas), medido no PDF."""
-    if key not in ("experience", "projects", "education", "courses") or not content:
+    if key not in ("experience", "projects", "education", "courses", "volunteer") or not content:
         return None
     blocks, current = [], []
     for i, line in enumerate(content):
@@ -508,8 +508,8 @@ def _head_spec(key: str, content: list[Line], breaks: set, body: dict) -> dict |
     follow = content[after] if after < len(content) and after not in breaks and content[after].page == head[-1].page else None
     parts = [[p.strip() for p in re.split(r"\s*\|\s*", l.body) if p.strip()] for l in head]
 
-    primary = {"experience": ROLE_RE, "education": DEGREE_RE}.get(key)
-    secondary = {"experience": COMPANY_RE, "education": SCHOOL_RE}.get(key)
+    primary = {"experience": ROLE_RE, "volunteer": ROLE_RE, "education": DEGREE_RE}.get(key)
+    secondary = {"experience": COMPANY_RE, "volunteer": COMPANY_RE, "education": SCHOOL_RE}.get(key)
 
     def guess(text):
         n = _norm(text)

@@ -142,6 +142,7 @@ export interface ResumeTemplate {
   id: string;
   name: string;
   description: string;
+  builtin: boolean;
 }
 
 export interface ResumeGenerateResult {
@@ -310,6 +311,12 @@ export async function generateResume(model_id: string): Promise<ResumeGenerateRe
     `${API_BASE}/api/resume/generate?model_id=${encodeURIComponent(model_id)}`,
     { method: "POST" }
   );
+}
+
+export async function deleteResumeTemplate(model_id: string): Promise<void> {
+  await _req<void>(`${API_BASE}/api/resume/templates/${encodeURIComponent(model_id)}`, {
+    method: "DELETE",
+  });
 }
 
 export function resumeDownloadUrl(model_id: string, fmt: "docx" | "pdf"): string {

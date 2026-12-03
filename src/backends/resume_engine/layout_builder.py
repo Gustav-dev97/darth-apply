@@ -170,14 +170,19 @@ def _twips(points: float) -> int:
     return int(round(points * 20))
 
 
+# Compressão usada só quando o currículo passa um pouco de uma página (ver build_from_layout)
+_SCALE = {"font": 1.0, "space": 1.0}
+
+
 def _para(box, align="left", before=0, after=0, pitch=None, indent=0, hanging=0, right=0):
     p = box.add_paragraph()
     p.alignment = ALIGN[align]
     f = p.paragraph_format
-    f.space_before, f.space_after = Pt(max(before, 0)), Pt(max(after, 0))
+    space = _SCALE["space"]
+    f.space_before, f.space_after = Pt(max(before, 0) * space), Pt(max(after, 0) * space)
     if pitch:
         f.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
-        f.line_spacing = Pt(pitch)
+        f.line_spacing = Pt(pitch * _SCALE["font"])
     if indent or hanging:
         f.left_indent = Pt(indent + hanging)
         f.first_line_indent = Pt(-hanging)
@@ -197,7 +202,7 @@ def _run(p, text, fmt, **override):
         for attr in ("ascii", "hAnsi", "cs", "eastAsia"):
             rfonts.set(qn(f"w:{attr}"), family)
     if s.get("size"):
-        font.size = Pt(s["size"])
+        font.size = Pt(round(s["size"] * _SCALE["font"] * 2) / 2)  # o Word só aceita meios pontos
     run.bold = bool(s.get("bold"))
     run.italic = bool(s.get("italic"))
     run.underline = bool(s.get("underline"))
@@ -401,7 +406,10 @@ def _atomic(function):
     def wrapper(box, *args, **kwargs):
         before = len(box.paragraphs)
         function(box, *args, **kwargs)
-        for p in box.paragraphs[before:][:-1]:
+        added = box.paragraphs[before:]
+        for p in added:
+            p.paragraph_format.keep_together = True  # nenhum parágrafo é partido entre páginas
+        for p in added[:-1]:
             p.paragraph_format.keep_with_next = True
     wrapper.__name__ = function.__name__
     return wrapper
@@ -608,6 +616,12 @@ def _render(box, key, profile, section, has_languages, width, first):
                 continue
             if isinstance(item, dict):
                 item = SimpleNamespace(**{"start_date": None, "end_date": None, "is_current": False, **item})
+            if head:
+                _head_entry(box, section, {"A": _pick(item, "role", "title", "name"),
+                                           "B": _pick(item, "organization", "company", "institution"),
+                                           "date": when(item) if _pick(item, "start_date", default=None) else ""},
+                            _pick(item, "description"), first and index == 0)
+                continue
             title = " | ".join(v for v in (_pick(item, "role", "title", "name"),
                                            _pick(item, "organization", "company", "institution")) if v)
             date = _range(item, " – ") if _pick(item, "start_date", default=None) else ""
@@ -699,8 +713,12 @@ def _plan_sections(profile, layout) -> list[dict]:
     planned = []
     for section in layout["sections"]:
         keys = list(section["keys"])
-        if "experience" in keys and "projects" not in template_keys:
-            keys.append("projects")
+        retitle = False
+        if "experience" in keys and "projects" not in template_keys and not _has_data("experience", profile) \
+                and _has_data("projects", profile):
+            # primeiro emprego: sem experiências, os projetos ocupam o lugar da seção de experiência
+            keys = ["projects"]
+            retitle = not re.search(r"projet|project", _plain_word(section["title"]))
         keys = [k for k in keys if k not in used and _has_data(k, profile)]
         use_summary = False
         if "objective" in keys and "summary" not in template_keys and profile.summary:
@@ -709,6 +727,8 @@ def _plan_sections(profile, layout) -> list[dict]:
         used.update(keys)
         if keys:
             title = DEFAULT_TITLES[keys[0]] if layout.get("fallback") else section["title"]
+            if retitle:
+                title = DEFAULT_TITLES["projects"].upper() if title.isupper() else DEFAULT_TITLES["projects"]
             planned.append({**section, "title": title, "keys": keys, "use_summary": use_summary})
 
     in_header = {"objective"} if "objective" not in template_keys else set()
@@ -725,7 +745,8 @@ def _plan_sections(profile, layout) -> list[dict]:
         model = {k: v for k, v in model.items() if k not in ("rule", "row", "span", "cols", "x", "use_summary")}
         title = DEFAULT_TITLES[key].upper() if upper else DEFAULT_TITLES[key]
         section = {**model, "title": title, "keys": [key], "gaps": {}, "format": {**model["format"]}}
-        section["format"].pop("head", None)  # o cabeçalho de várias linhas é do tipo de seção original
+        if not ({"experience", "projects", "volunteer"} & set(model["keys"]) and key in ("projects", "volunteer")):
+            section["format"].pop("head", None)  # o cabeçalho de várias linhas é do tipo de seção original
         if not layout["columns"]:
             section["column"] = "main"
         same_column = [i for i, s in enumerate(planned) if s["column"] == section["column"]]
@@ -752,9 +773,12 @@ def _add_sections(box, profile, layout, sections, width, first_before=None, blee
         _heading(box, section, layout, first_before if index == 0 else None, bleed=bleed)
         for position, key in enumerate(section["keys"]):
             _render(box, key, profile, section, has_languages, width, position == 0)
-        if index in keep:  # seção inteira na mesma página: todos os parágrafos, menos o último, grudam no seguinte
-            for p in box.paragraphs[start:][:-1]:
-                p.paragraph_format.keep_with_next = True
+        if section.get("_id", index) in keep:
+            # seção que ia ser dividida entre páginas começa na página seguinte (o LibreOffice não respeita
+            # de forma confiável uma cadeia longa de "manter com o próximo", então a quebra é explícita)
+            first = box.paragraphs[start]
+            first.paragraph_format.page_break_before = True
+            first.paragraph_format.space_before = Pt(0)
 
 
 ENTRY_ATTR = {"experience": "experiences", "projects": "projects", "education": "educations", "courses": "courses"}
@@ -944,7 +968,7 @@ def _set_background(doc, color: str):
     )
 
 
-def _build(profile, style: dict, keep=frozenset()):
+def _build(profile, style: dict, keep=frozenset(), order=None):
     layout = style["layout"]
     page = layout["page"]
     doc = Document()
@@ -987,6 +1011,11 @@ def _build(profile, style: dict, keep=frozenset()):
             _add_contact(doc, profile, layout)
         _add_headline(doc, profile, layout)
         sections = _plan_sections(profile, layout)
+        for number, planned in enumerate(sections):
+            planned["_id"] = number  # identidade da seção, estável mesmo se a ordem mudar
+        if order and not layout.get("grid"):
+            by_id = {s["_id"]: s for s in sections}
+            sections = [by_id[i] for i in order if i in by_id] + [s for s in sections if s["_id"] not in order]
         if layout.get("grid"):
             _add_grid(doc, profile, layout, sections)
             tail = _para(doc)  # o Word exige um parágrafo depois de uma tabela final
@@ -994,7 +1023,9 @@ def _build(profile, style: dict, keep=frozenset()):
             _run(tail, " ", {"size": 1})
         else:
             _add_sections(doc, profile, layout, sections, width, bleed=True, keep=keep)
-    doc._planned = [s["title"] for s in _plan_sections(profile, layout)] if not two else []
+    doc._planned = [s["title"] for s in sections] if not two else []
+    doc._ids = [s["_id"] for s in sections] if not two else []
+    doc._keys = [set(s["keys"]) for s in sections] if not two else []
     return doc
 
 
@@ -1045,17 +1076,18 @@ def _plain(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _section_to_keep(doc, layout, folder, keep) -> int | None:
-    """Procura, no PDF gerado, a primeira seção que começa numa página e termina em outra
-    mas caberia inteira numa página só. Devolve o índice dela (ou None)."""
+# custo de dividir uma seção entre páginas, em fração da página: só vale empurrá-la inteira para a
+# página seguinte se o espaço em branco que isso deixa for menor que isso
+SPLIT_PENALTY = 0.40
+# (fonte, espaçamento): aperta aos poucos, nunca abaixo de 8 pt
+COMPRESSION = [(1.0, 0.85), (0.97, 0.72), (0.94, 0.6), (0.91, 0.5)]
+
+
+def _page_text(pdf):
+    """Linhas de texto de cada página: (página, topo, base, texto normalizado)."""
     import pymupdf
 
-    pdf = _render_pdf(doc, folder)
-    if not pdf:
-        return None
     with pymupdf.open(pdf) as rendered:
-        if rendered.page_count < 2:
-            return None
         lines = []
         for number, page in enumerate(rendered):
             for block in page.get_text("dict")["blocks"]:
@@ -1064,48 +1096,140 @@ def _section_to_keep(doc, layout, folder, keep) -> int | None:
                     if text:
                         lines.append((number, line["bbox"][1], line["bbox"][3], _plain(text)))
         lines.sort(key=lambda l: (l[0], l[1]))
-        height = rendered[0].rect.height
+        return rendered.page_count, rendered[0].rect.height, lines
 
+
+# seções curtas e "de apoio": podem subir para preencher o fim da página 1, deixando as principais
+# (experiência, projetos, voluntariado, prêmios) juntas no começo da página 2
+FILLERS = {"education", "courses", "languages", "skills"}
+
+
+def _next_step(doc, layout, pdf, keep) -> dict | None:
+    """Olha o PDF gerado e decide o próximo ajuste de paginação:
+    - {"order": [...]}: sobe seções de apoio (formação, cursos, idiomas...) para o espaço que sobra na
+      página 1, quando uma seção principal vai começar na página seguinte;
+    - {"keep": id}: seção que começa numa página e termina em outra vai inteira para a seguinte, se
+      isso não deixar um buraco grande."""
+    pages, height, lines = _page_text(pdf)
+    if pages < 2:
+        return None
     page = layout["page"]
     usable = height - page["top"] - page["bottom"]
+    limit = height - page["bottom"]
+
     starts, cursor = [], 0
-    for index, title in enumerate(doc._planned):
+    for pos, title in enumerate(doc._planned):
         wanted = _plain(title)
         found = next((i for i in range(cursor, len(lines)) if lines[i][3] == wanted), None)
         if found is None:
             continue
-        starts.append((index, found))
+        starts.append((pos, found))
         cursor = found + 1
+    if not starts:
+        return None
     ends = [s[1] for s in starts[1:]] + [len(lines)]
-    for (index, first), end in zip(starts, ends):
+    infos = []
+    for (pos, first), end in zip(starts, ends):
         part = lines[first:end]
-        pages = sorted({l[0] for l in part})
-        if len(pages) < 2 or index in keep:
+        spanned = sorted({l[0] for l in part})
+        total = sum(max(l[2] for l in part if l[0] == n) - min(l[1] for l in part if l[0] == n) for n in spanned)
+        prev = lines[first - 1] if first else None
+        gap = (part[0][1] - prev[2]) if prev and prev[0] == part[0][0] else 18.0
+        infos.append({"pos": pos, "id": doc._ids[pos], "keys": doc._keys[pos], "spans": len(spanned),
+                      "total": total, "page": part[0][0], "prev": prev, "gap": max(gap, 0.0)})
+
+    # 1) subir seções de apoio para o espaço vazio antes de uma seção principal
+    for n, info in enumerate(infos):
+        prev = info["prev"]
+        if prev is None or info["keys"] <= FILLERS or info["total"] > usable * 0.97:
             continue
-        total = sum(max(l[2] for l in part if l[0] == n) - min(l[1] for l in part if l[0] == n) for n in pages)
-        available = height - page["bottom"] - part[0][1]  # espaço que sobrava na página onde o título caiu
-        if total <= usable * 0.97 and available <= usable * 0.6:
-            return index
+        at_top = prev[0] < info["page"]
+        if not (info["spans"] >= 2 or at_top):
+            continue
+        room = limit - prev[2]
+        left, chosen = room - usable * 0.04, []
+        for later in infos[n + 1:]:
+            need = later["total"] + later["gap"]
+            if later["keys"] <= FILLERS and later["id"] not in keep and need <= left:
+                chosen.append(later["id"])
+                left -= need
+        remaining = left + usable * 0.04  # espaço que ainda sobraria na página depois de subir as seções
+        if chosen and remaining <= usable * SPLIT_PENALTY:
+            ids = [i["id"] for i in infos]
+            rest = [i for i in ids if i not in chosen]
+            at = rest.index(info["id"])
+            return {"order": rest[:at] + chosen + rest[at:]}
+
+    # 2) seção dividida entre páginas que cabe inteira na seguinte
+    for info in infos:
+        prev = info["prev"]
+        if info["spans"] < 2 or info["id"] in keep or prev is None:
+            continue
+        available = limit - prev[2] - info["gap"]
+        if info["total"] <= usable * 0.97 and available <= usable * SPLIT_PENALTY:
+            return {"keep": info["id"]}
     return None
 
 
+def _overflow(pdf, top) -> tuple[int, float]:
+    """Número de páginas e quanto da última página está ocupado (em pontos)."""
+    pages, _, lines = _page_text(pdf)
+    last = [l for l in lines if l[0] == pages - 1]
+    return pages, (max(l[2] for l in last) - top) if last else 0.0
+
+
 def build_from_layout(profile, style: dict, paginate: bool = True):
-    """Gera o DOCX. Se uma seção ficou dividida entre páginas e caberia inteira numa só, ela vai para a página seguinte."""
+    """Gera o DOCX e ajusta a paginação:
+    1. se passa só um pouco de uma página, aperta fontes e espaços para caber em uma só;
+    2. nenhuma entrada (cargo, projeto, curso) é partida entre páginas;
+    3. uma seção que começaria no fim da página e terminaria na outra vai inteira para a seguinte,
+       mas só se isso não deixar um buraco grande na página anterior."""
     keep: set[int] = set()
+    _SCALE.update(font=1.0, space=1.0)
     doc = _build(profile, style, keep)
     layout = style["layout"]
-    if not paginate or layout["columns"] or layout.get("grid"):
+    if not paginate:
         return doc
     try:
         import tempfile
 
+        two = bool(layout["columns"])
+        top = 28 if two else layout["page"]["top"]
+        usable = layout["page"]["height"] - (60 if two else layout["page"]["top"] + layout["page"]["bottom"])
         with tempfile.TemporaryDirectory() as folder:
-            for _ in range(4):
-                index = _section_to_keep(doc, layout, folder, keep)
-                if index is None:
+            pdf = _render_pdf(doc, folder)
+            if not pdf:
+                return doc
+            pages, used = _overflow(pdf, top)
+            if pages == 2 and used <= usable * 0.30:
+                for font, space in COMPRESSION:
+                    if style["body_size"] * font < 8:
+                        continue
+                    _SCALE.update(font=font, space=space)
+                    trial = _build(profile, style, keep)
+                    path = _render_pdf(trial, folder)
+                    if path and _overflow(path, top)[0] == 1:
+                        return trial
+                _SCALE.update(font=1.0, space=1.0)
+            if two or layout.get("grid"):
+                return doc
+            original, order = doc, None
+            for _ in range(6):
+                pdf = _render_pdf(doc, folder)
+                step = _next_step(doc, layout, pdf, keep) if pdf else None
+                if step is None:
                     break
-                keep.add(index)
-                doc = _build(profile, style, keep)
+                if "keep" in step:
+                    keep.add(step["keep"])
+                else:
+                    order = step["order"]
+                doc = _build(profile, style, keep, order)
+            if doc is not original:
+                final = _render_pdf(doc, folder)
+                if not final or _overflow(final, top)[0] > pages:
+                    return original  # o ajuste piorou: fica com a versão original
     except Exception as e:  # sem LibreOffice ou erro de leitura: segue sem o ajuste
         print(f"[AVISO] Paginação automática ignorada: {e}", flush=True)
+    finally:
+        _SCALE.update(font=1.0, space=1.0)
     return doc

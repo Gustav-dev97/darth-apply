@@ -617,6 +617,24 @@ def generate_resume(model_id: str = "classico", db: Session = Depends(get_db)):
         "pdf_ats": pdf_ats,
     }
 
+BUILTIN_MODELS = {"classico", "moderno"}
+
+
+@router.delete("/templates/{model_id}")
+def delete_template(model_id: str):
+    """Remove um modelo importado. Modelos nativos (classico, moderno) são protegidos."""
+    if model_id in BUILTIN_MODELS:
+        raise HTTPException(
+            400,
+            f"O modelo '{model_id}' é nativo e não pode ser removido.",
+        )
+    if not re.match(r"^[a-zA-Z0-9_]+$", model_id):
+        raise HTTPException(400, "model_id inválido.")
+    dest = MODELS_DIR / f"{model_id}.py"
+    if not dest.exists():
+        raise HTTPException(404, f"Modelo '{model_id}' não encontrado.")
+    dest.unlink()
+    return {"ok": True, "model_id": model_id}
 
 @router.get("/download/{model_id}/{fmt}")
 def download_resume(model_id: str, fmt: str):

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import {
+    deleteResumeTemplate,
     generateResume,
     getResumeTemplates,
     resumeDownloadUrl,
@@ -12,6 +13,7 @@ const templates = ref<ResumeTemplate[]>([]);
 const selectedModel = ref<string>("");
 const generating = ref(false);
 const loadingTemplates = ref(false);
+const deleting = ref<string | null>(null);
 const error = ref<string | null>(null);
 const templateError = ref<string | null>(null);
 const result = ref<ResumeGenerateResult | null>(null);
@@ -25,11 +27,14 @@ async function loadTemplates(retries = 5) {
             if (templates.value.length > 0 && !selectedModel.value) {
                 selectedModel.value = templates.value[0].id;
             }
+            // Se o modelo selecionado sumiu, cai no primeiro
+            if (!templates.value.some((t) => t.id === selectedModel.value)) {
+                selectedModel.value = templates.value[0]?.id ?? "";
+            }
             loadingTemplates.value = false;
             return;
         } catch (e: any) {
             if (attempt < retries - 1) {
-                // Espera 3s e tenta de novo (backend pode estar subindo)
                 await new Promise((r) => setTimeout(r, 3000));
                 continue;
             }
@@ -42,7 +47,32 @@ async function loadTemplates(retries = 5) {
 
 onMounted(() => loadTemplates());
 
+async function removeModel(template: ResumeTemplate) {
+    if (
+        !confirm(
+            `Remover o modelo "${template.name}"?\n\nO arquivo .py será apagado e não poderá ser recuperado.`,
+        )
+    ) {
+        return;
+    }
+    deleting.value = template.id;
+    error.value = null;
+    try {
+        await deleteResumeTemplate(template.id);
+        if (selectedModel.value === template.id) {
+            selectedModel.value = "";
+        }
+        result.value = null;
+        await loadTemplates();
+    } catch (e: any) {
+        error.value = e?.message ?? String(e);
+    } finally {
+        deleting.value = null;
+    }
+}
+
 async function generate() {
+    if (!selectedModel.value) return;
     generating.value = true;
     error.value = null;
     result.value = null;
@@ -75,14 +105,25 @@ function download(fmt: "docx" | "pdf") {
             <button class="retry" @click="loadTemplates()">Tentar novamente</button>
         </p>
 
-        <div v-if="!loadingTemplates && templates.length > 0" class="field">
-            <label>Modelo</label>
-            <select v-model="selectedModel" :disabled="generating">
-                <option v-for="t in templates" :key="t.id" :value="t.id">
-                    {{ t.name }} — {{ t.description }}
-                </option>
-            </select>
-        </div>
+        <ul v-if="!loadingTemplates && templates.length" class="model-list">
+            <li v-for="t in templates" :key="t.id" class="model-row" :class="{ active: selectedModel === t.id }"
+                @click="selectedModel = t.id">
+                <span class="radio" aria-hidden="true">
+                    {{ selectedModel === t.id ? "◉" : "○" }}
+                </span>
+                <div class="meta">
+                    <div class="name">
+                        {{ t.name }}
+                        <span v-if="t.builtin" class="badge-builtin" title="Nativo do projeto">nativo</span>
+                    </div>
+                    <div class="desc">{{ t.description }}</div>
+                </div>
+                <button v-if="!t.builtin" class="btn-delete" :disabled="deleting === t.id || generating"
+                    :title="`Remover ${t.name}`" @click.stop="removeModel(t)">
+                    {{ deleting === t.id ? "…" : "🗑" }}
+                </button>
+            </li>
+        </ul>
 
         <button class="btn-generate" :disabled="generating || !selectedModel || loadingTemplates" @click="generate">
             {{ generating ? "Gerando…" : "Gerar Currículo" }}
@@ -108,8 +149,12 @@ function download(fmt: "docx" | "pdf") {
                 </div>
                 <button @click="download('pdf')">Baixar</button>
             </div>
+            <div v-else class="warn">
+                PDF não gerado. Instale o LibreOffice para habilitar a conversão.
+            </div>
 
             <h3>Verificação ATS</h3>
+
             <div class="ats-block">
                 <h4>
                     DOCX
@@ -119,6 +164,21 @@ function download(fmt: "docx" | "pdf") {
                 </h4>
                 <ul>
                     <li v-for="c in result.docx_ats.checks" :key="c.name" :class="c.passed ? 'ok' : 'fail'">
+                        {{ c.passed ? "✓" : "✗" }} {{ c.name }}
+                        <span v-if="c.detail" class="detail">({{ c.detail }})</span>
+                    </li>
+                </ul>
+            </div>
+
+            <div v-if="result.pdf_ats" class="ats-block">
+                <h4>
+                    PDF
+                    <span :class="['badge', result.pdf_ats.passed ? 'ok' : 'fail']">
+                        {{ result.pdf_ats.passed ? "Aprovado" : "Reprovado" }}
+                    </span>
+                </h4>
+                <ul>
+                    <li v-for="c in result.pdf_ats.checks" :key="c.name" :class="c.passed ? 'ok' : 'fail'">
                         {{ c.passed ? "✓" : "✗" }} {{ c.name }}
                         <span v-if="c.detail" class="detail">({{ c.detail }})</span>
                     </li>
@@ -144,24 +204,97 @@ function download(fmt: "docx" | "pdf") {
     font-style: italic;
 }
 
-.field {
-    display: flex;
-    flex-direction: column;
+.model-list {
+    list-style: none;
+    padding: 0;
     margin: 0.75rem 0;
+    border: 1px solid #e0e0e0;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #fff;
 }
 
-.field label {
-    font-size: 0.85rem;
+.model-row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.6rem 0.9rem;
+    cursor: pointer;
+    border-bottom: 1px solid #f0f0f0;
+    transition: background 0.15s;
+}
+
+.model-row:last-child {
+    border-bottom: 0;
+}
+
+.model-row:hover {
+    background: #f7f7f7;
+}
+
+.model-row.active {
+    background: #f5ebfa;
+}
+
+.radio {
+    color: #7a1fa2;
+    font-size: 1rem;
+}
+
+.meta {
+    flex: 1;
+    min-width: 0;
+}
+
+.name {
     font-weight: 600;
-    margin-bottom: 0.25rem;
+    font-size: 0.92rem;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
 }
 
-.field select {
-    padding: 0.5rem;
-    border: 1px solid #ccc;
+.desc {
+    font-size: 0.82rem;
+    color: #666;
+    margin-top: 0.1rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.badge-builtin {
+    background: #e0e0e0;
+    color: #444;
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.05rem 0.4rem;
+    border-radius: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.btn-delete {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 0.25rem 0.5rem;
     border-radius: 4px;
-    font-family: inherit;
+    cursor: pointer;
     font-size: 0.95rem;
+    color: #b00020;
+    opacity: 0.6;
+    transition: all 0.15s;
+}
+
+.btn-delete:hover:not(:disabled) {
+    background: #fde2e2;
+    border-color: #b00020;
+    opacity: 1;
+}
+
+.btn-delete:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
 }
 
 .btn-generate {
@@ -220,6 +353,15 @@ function download(fmt: "docx" | "pdf") {
     color: #555;
     word-break: break-all;
     margin-top: 0.15rem;
+}
+
+.warn {
+    background: #fff7e6;
+    border: 1px solid #f0c674;
+    border-radius: 6px;
+    padding: 0.6rem 1rem;
+    font-size: 0.9rem;
+    margin-bottom: 0.5rem;
 }
 
 .ats-block {
