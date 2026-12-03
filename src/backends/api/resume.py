@@ -12,6 +12,8 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, selectinload
 
+import uuid
+
 from db import UserProfile, get_db
 from resume_engine import (
     build_resume,
@@ -28,6 +30,47 @@ from .llm_manager import get_llm
 router = APIRouter(prefix="/api/resume", tags=["resume"])
 
 DOCX_MEDIA = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _previews_dir() -> Path:
+    from db.paths import get_app_data_dir
+
+    path = get_app_data_dir() / "previews"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _render_preview(profile, style: dict) -> str | None:
+    """Gera um PDF de preview do currículo com o STYLE e retorna um UUID (ou None)."""
+    try:
+        from resume_engine.layout_builder import build_from_layout
+
+        previews = _previews_dir()
+        key = str(uuid.uuid4())
+        doc = build_from_layout(profile, style, paginate=False)
+        docx_path = previews / f"{key}.docx"
+        doc.save(str(docx_path))
+        pdf_path = convert_docx_to_pdf(docx_path, previews)
+        docx_path.unlink(missing_ok=True)
+        if not pdf_path or not Path(pdf_path).exists():
+            return None
+        return key
+    except Exception as e:
+        print(f"[preview] Falha ao renderizar: {e}", flush=True)
+        return None
+
+
+def _find_preview_pdf(key: str) -> Path | None:
+    if not re.match(r"^[a-zA-Z0-9_-]+$", key):
+        return None
+    for path in (
+        _previews_dir() / f"{key}.pdf",
+        get_resumes_dir() / f"curriculo-{key}.pdf",
+    ):
+        if path.exists():
+            return path
+    return None
+
 
 # Pasta onde os STYLEs (modelos) são salvos
 MODELS_DIR = Path(__file__).parent.parent / "resume_engine" / "models"
@@ -462,6 +505,7 @@ def _pdf_to_image_base64(pdf_path: Path, page_num: int = 0) -> str:
     doc.close()
     return base64.b64encode(png_bytes).decode("utf-8")
 
+
 def _save_upload_as_pdf(file: UploadFile, folder: Path) -> Path:
     """Salva o upload (PDF ou DOCX) e devolve o caminho de um PDF."""
     suffix = Path(file.filename or "").suffix.lower()
@@ -475,7 +519,9 @@ def _save_upload_as_pdf(file: UploadFile, folder: Path) -> Path:
 
     pdf_path = convert_docx_to_pdf(source, folder)
     if not pdf_path:
-        raise HTTPException(503, "Não foi possível converter o DOCX. Verifique o LibreOffice.")
+        raise HTTPException(
+            503, "Não foi possível converter o DOCX. Verifique o LibreOffice."
+        )
     return Path(pdf_path)
 
 
@@ -498,7 +544,9 @@ def _classify_section(title: str, sample: str) -> list[str]:
         task = Task(
             description=(
                 f"Título da seção: {title}\nTrecho do conteúdo:\n{sample[:600]}\n\n"
-                "Categorias possíveis:\n" + "\n".join(f"- {k}: {SECTION_HELP[k]}" for k in SECTION_KEYS) + "\n\n"
+                "Categorias possíveis:\n"
+                + "\n".join(f"- {k}: {SECTION_HELP[k]}" for k in SECTION_KEYS)
+                + "\n\n"
                 "Decida pelo CONTEÚDO, não só pelo título. Se o conteúdo não combinar com nenhuma categoria "
                 "(por exemplo hobbies ou referências), responda 'nenhuma'. Não invente: uma lista de tecnologias "
                 "não é 'languages', e texto corrido não é 'contact'.\n"
@@ -507,15 +555,19 @@ def _classify_section(title: str, sample: str) -> list[str]:
             expected_output="Nomes de categorias separados por vírgula.",
             agent=agent,
         )
-        answer = str(Crew(agents=[agent], tasks=[task], verbose=False).kickoff()).lower()
+        answer = str(
+            Crew(agents=[agent], tasks=[task], verbose=False).kickoff()
+        ).lower()
     except Exception as e:
-        print(f"[AVISO] Não foi possível classificar a seção '{title}': {e}", flush=True)
+        print(
+            f"[AVISO] Não foi possível classificar a seção '{title}': {e}", flush=True
+        )
         return []
     return [key for key in SECTION_KEYS if re.search(rf"\b{key}\b", answer)]
 
 
 @router.post("/analyze-style")
-def analyze_style(file: UploadFile = File(...)):
+def analyze_style(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """Mede o layout do currículo enviado (PDF ou DOCX) e devolve um STYLE."""
     from resume_engine.layout_extractor import extract_layout, style_from_layout
 
@@ -528,9 +580,25 @@ def analyze_style(file: UploadFile = File(...)):
 
     style = style_from_layout(layout, name=Path(file.filename).stem[:60])
     summary = "\n".join(
-        f"{s['title']} → {', '.join(s['keys']) or 'não reconhecida'}" for s in layout["sections"]
+        f"{s['title']} → {', '.join(s['keys']) or 'não reconhecida'}"
+        for s in layout["sections"]
     )
-    return {"style": style, "visual_analysis": f"{style['description']}\n{summary}"}
+
+    preview_id = None
+    try:
+        profile = _require_profile(db)
+        preview_id = _render_preview(profile, style)
+    except HTTPException:
+        pass  # perfil ainda não existe — pula o preview
+    except Exception as e:
+        print(f"[preview] Erro: {e}", flush=True)
+
+    return {
+        "style": style,
+        "visual_analysis": f"{style['description']}\n{summary}",
+        "preview_id": preview_id,
+    }
+
 
 # =============================================================================
 # AI: Persistência de modelos inferidos
@@ -617,6 +685,7 @@ def generate_resume(model_id: str = "classico", db: Session = Depends(get_db)):
         "pdf_ats": pdf_ats,
     }
 
+
 BUILTIN_MODELS = {"classico", "moderno"}
 
 
@@ -636,6 +705,7 @@ def delete_template(model_id: str):
     dest.unlink()
     return {"ok": True, "model_id": model_id}
 
+
 @router.get("/download/{model_id}/{fmt}")
 def download_resume(model_id: str, fmt: str):
     if fmt not in ("docx", "pdf"):
@@ -647,3 +717,35 @@ def download_resume(model_id: str, fmt: str):
 
     media = DOCX_MEDIA if fmt == "docx" else "application/pdf"
     return FileResponse(path, filename=f"curriculo-{model_id}.{fmt}", media_type=media)
+
+
+@router.get("/preview/{key}/thumbnail")
+def preview_thumbnail(key: str):
+    pdf = _find_preview_pdf(key)
+    if not pdf:
+        raise HTTPException(404, "Preview não encontrado.")
+    thumb = _previews_dir() / f"{key}.png"
+    if thumb.exists() and thumb.stat().st_mtime >= pdf.stat().st_mtime:
+        return FileResponse(thumb, media_type="image/png")
+    try:
+        import fitz
+
+        with fitz.open(str(pdf)) as doc:
+            if not doc.page_count:
+                raise HTTPException(404, "Preview vazio.")
+            page = doc[0]
+            pix = page.get_pixmap(dpi=80)
+            pix.save(str(thumb))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"Erro ao gerar thumbnail: {e}")
+    return FileResponse(thumb, media_type="image/png")
+
+
+@router.get("/preview/{key}/pdf")
+def preview_pdf(key: str):
+    pdf = _find_preview_pdf(key)
+    if not pdf:
+        raise HTTPException(404, "Preview não encontrado.")
+    return FileResponse(pdf, media_type="application/pdf")
