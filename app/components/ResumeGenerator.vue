@@ -4,12 +4,15 @@ import {
     deleteResumeTemplate,
     generateResume,
     getResumeTemplates,
+    getTemplateDetail,
     resumeDownloadUrl,
+    updateTemplate,
     type ResumeGenerateResult,
     type ResumeTemplate,
 } from "../services/api";
 import ResumeModelUploader from "./ResumeModelUploader.vue";
 import ResumePreviewModal from "./ResumePreviewModal.vue";
+import StyleEditorModal from "./StyleEditorModal.vue";
 
 const API_BASE = "http://127.0.0.1:8008";
 
@@ -24,9 +27,15 @@ const templateError = ref<string | null>(null);
 const result = ref<ResumeGenerateResult | null>(null);
 const previewTimestamp = ref(Date.now());
 const showPreviewModal = ref(false);
+const showEditor = ref(false);
+const editorStyle = ref<any | null>(null);
 
 const selectedName = computed(
     () => templates.value.find((t) => t.id === selectedModel.value)?.name ?? "",
+);
+
+const selectedIsEditable = computed(
+    () => templates.value.find((t) => t.id === selectedModel.value)?.builtin === false,
 );
 
 const thumbUrl = computed(() => {
@@ -89,6 +98,32 @@ async function removeModel(template: ResumeTemplate) {
         error.value = e?.message ?? String(e);
     } finally {
         deleting.value = null;
+    }
+}
+
+async function openEditor() {
+    if (!selectedModel.value) return;
+    try {
+        const detail = await getTemplateDetail(selectedModel.value);
+        if (detail.builtin) {
+            alert("Modelos nativos não podem ser editados.");
+            return;
+        }
+        editorStyle.value = detail.style;
+        showEditor.value = true;
+    } catch (e: any) {
+        error.value = e?.message ?? String(e);
+    }
+}
+
+async function onEditorSaved(style: any, note: string) {
+    if (!selectedModel.value) return;
+    try {
+        await updateTemplate(selectedModel.value, style, note);
+        showEditor.value = false;
+        await loadTemplates();
+    } catch (e: any) {
+        error.value = e?.message ?? String(e);
     }
 }
 
@@ -180,9 +215,14 @@ function download(fmt: "docx" | "pdf") {
                 <span class="label">Modelo selecionado</span>
                 <strong>{{ selectedName }}</strong>
             </div>
-            <button class="btn-generate" :disabled="generating" @click="generate">
-                {{ generating ? "Gerando…" : "Gerar Currículo" }}
-            </button>
+            <div class="action-bar-actions">
+                <button v-if="selectedIsEditable" class="btn-edit-model" :disabled="generating" @click="openEditor">
+                    ✏️ Editar modelo
+                </button>
+                <button class="btn-generate" :disabled="generating" @click="generate">
+                    {{ generating ? "Gerando…" : "Gerar Currículo" }}
+                </button>
+            </div>
         </div>
 
         <p v-if="error" class="msg error">Erro: {{ error }}</p>
@@ -262,6 +302,9 @@ function download(fmt: "docx" | "pdf") {
 
         <ResumePreviewModal v-if="showPreviewModal && result" :preview-key="result.model_id"
             :title="`Prévia · ${selectedName}`" @close="showPreviewModal = false" />
+
+        <StyleEditorModal v-if="showEditor && editorStyle" :initial-style="editorStyle" title="Editar modelo"
+            @save="onEditorSaved" @cancel="showEditor = false" />
     </div>
 </template>
 
@@ -270,7 +313,6 @@ function download(fmt: "docx" | "pdf") {
     max-width: 780px;
 }
 
-/* ---------------------------------------------------------------- header */
 .page-header {
     display: flex;
     justify-content: space-between;
@@ -321,7 +363,6 @@ function download(fmt: "docx" | "pdf") {
     line-height: 1;
 }
 
-/* ---------------------------------------------------------------- models */
 .models-section {
     margin-bottom: 1.25rem;
 }
@@ -466,7 +507,6 @@ function download(fmt: "docx" | "pdf") {
     animation: spin 0.8s linear infinite;
 }
 
-/* ---------------------------------------------------------------- action */
 .action-bar {
     display: flex;
     justify-content: space-between;
@@ -501,6 +541,36 @@ function download(fmt: "docx" | "pdf") {
     white-space: nowrap;
 }
 
+.action-bar-actions {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    flex-shrink: 0;
+}
+
+.btn-edit-model {
+    background: transparent;
+    color: #7a1fa2;
+    border: 1px solid #7a1fa2;
+    padding: 0.55rem 1rem;
+    border-radius: 6px;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s;
+}
+
+.btn-edit-model:hover:not(:disabled) {
+    background: #7a1fa2;
+    color: #fff;
+}
+
+.btn-edit-model:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 .btn-generate {
     background: #7a1fa2;
     color: #fff;
@@ -523,7 +593,6 @@ function download(fmt: "docx" | "pdf") {
     cursor: wait;
 }
 
-/* ---------------------------------------------------------------- result */
 .result-card {
     background: #fff;
     border: 1px solid #e0e0e0;
@@ -552,7 +621,6 @@ function download(fmt: "docx" | "pdf") {
     color: #888;
     padding: 0.2rem 0.5rem;
     border-radius: 4px;
-    transition: all 0.15s;
 }
 
 .btn-close:hover {
@@ -724,7 +792,6 @@ function download(fmt: "docx" | "pdf") {
     cursor: pointer;
     font-size: 0.85rem;
     color: #666;
-    user-select: none;
 }
 
 .ats-details summary:hover {
@@ -764,7 +831,6 @@ function download(fmt: "docx" | "pdf") {
     font-size: 0.8em;
 }
 
-/* ---------------------------------------------------------------- misc */
 .info {
     color: #666;
     font-size: 0.9rem;

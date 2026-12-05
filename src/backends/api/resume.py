@@ -105,6 +105,170 @@ IGNORED_FONTS = {
     "wingdings3",
 }
 
+def _preferences_path() -> Path:
+    return MODELS_DIR / "preferences.json"
+
+
+def _load_preferences() -> dict:
+    path = _preferences_path()
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_preference(model_id: str, note: str) -> None:
+    prefs = _load_preferences()
+    if note.strip():
+        prefs[model_id] = note.strip()
+    else:
+        prefs.pop(model_id, None)
+    _preferences_path().write_text(
+        json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+def _compact_style(style: dict) -> dict:
+    """Reduz o STYLE ao essencial editável, para caber no contexto da IA."""
+    layout = style.get("layout") or {}
+    compact = {"font": style.get("font"), "body_size": style.get("body_size")}
+
+    def text_props(obj):
+        if not obj:
+            return {}
+        return {
+            "size": obj.get("size"),
+            "bold": bool(obj.get("bold")),
+            "italic": bool(obj.get("italic")),
+            "underline": bool(obj.get("underline")),
+        }
+
+    if layout.get("name"):
+        props = text_props(layout["name"])
+        props["align"] = layout["name"].get("align")
+        props["has_line"] = bool(layout["name"].get("line"))
+        compact["name"] = props
+    if layout.get("contact"):
+        props = text_props(layout["contact"])
+        props["align"] = layout["contact"].get("align", "left")
+        compact["contact"] = props
+    if layout.get("headline"):
+        props = text_props(layout["headline"])
+        props["align"] = layout["headline"].get("align", "left")
+        compact["headline"] = props
+    if layout.get("heading"):
+        props = text_props(layout["heading"])
+        props["align"] = layout["heading"].get("align")
+        props["has_line"] = bool(layout["heading"].get("line_below"))
+        props["space_before"] = layout["heading"].get("space_before")
+        props["space_after"] = layout["heading"].get("space_after")
+        compact["heading"] = props
+
+    compact["sections"] = []
+    for s in layout.get("sections") or []:
+        body = s.get("body") or {}
+        compact["sections"].append({
+            "title": s.get("title"),
+            "keys": s.get("keys", []),
+            "body_size": body.get("size"),
+            "body_bold": bool(body.get("bold")),
+            "body_italic": bool(body.get("italic")),
+            "body_underline": bool(body.get("underline")),
+            "body_pitch": body.get("pitch"),
+        })
+    return compact
+
+
+def _merge_compact(original: dict, compact: dict) -> dict:
+    """Aplica as mudanças do compact de volta ao STYLE completo."""
+    style = json.loads(json.dumps(original))
+
+    if compact.get("font"):
+        def walk(obj):
+            if isinstance(obj, dict):
+                if "font" in obj:
+                    obj["font"] = compact["font"]
+                for v in obj.values():
+                    walk(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    walk(v)
+        walk(style)
+        style["font"] = compact["font"]
+
+    if compact.get("body_size"):
+        style["body_size"] = compact["body_size"]
+
+    layout = style.get("layout")
+    if not layout:
+        return style
+
+    def apply_text(target, source):
+        if not source or not target:
+            return
+        if source.get("size"):
+            target["size"] = source["size"]
+        if "bold" in source:
+            target["bold"] = bool(source["bold"])
+        if "italic" in source:
+            target["italic"] = bool(source["italic"])
+        if "underline" in source:
+            target["underline"] = bool(source["underline"])
+
+    if "name" in compact and layout.get("name"):
+        apply_text(layout["name"], compact["name"])
+        if compact["name"].get("align"):
+            layout["name"]["align"] = compact["name"]["align"]
+        if compact["name"].get("has_line") and not layout["name"].get("line"):
+            layout["name"]["line"] = {"color": "#000000", "width": 0.5, "length": 100}
+        elif not compact["name"].get("has_line"):
+            layout["name"]["line"] = None
+
+    if "contact" in compact and layout.get("contact"):
+        apply_text(layout["contact"], compact["contact"])
+
+    if "headline" in compact and layout.get("headline"):
+        apply_text(layout["headline"], compact["headline"])
+
+    if "heading" in compact and layout.get("heading"):
+        apply_text(layout["heading"], compact["heading"])
+        h = compact["heading"]
+        if h.get("align"):
+            layout["heading"]["align"] = h["align"]
+        if h.get("space_before") is not None:
+            layout["heading"]["space_before"] = h["space_before"]
+        if h.get("space_after") is not None:
+            layout["heading"]["space_after"] = h["space_after"]
+        if h.get("has_line") and not layout["heading"].get("line_below"):
+            layout["heading"]["line_below"] = {"color": "#000000", "width": 0.5, "length": 100}
+        elif not h.get("has_line"):
+            layout["heading"]["line_below"] = None
+
+    new_sections = compact.get("sections")
+    if isinstance(new_sections, list) and layout.get("sections"):
+        old_titles = [s.get("title") for s in layout["sections"]]
+        new_titles = [s.get("title") for s in new_sections]
+        if new_titles != old_titles and sorted(new_titles) == sorted(t for t in old_titles if t):
+            by_title = {s.get("title"): s for s in layout["sections"]}
+            ordered = [by_title[t] for t in new_titles if t in by_title]
+            if len(ordered) == len(layout["sections"]):
+                layout["sections"] = ordered
+        for cs in new_sections:
+            for os_ in layout["sections"]:
+                if os_.get("title") == cs.get("title"):
+                    body = os_.setdefault("body", {})
+                    if cs.get("body_size"):
+                        body["size"] = cs["body_size"]
+                    if "body_bold" in cs:
+                        body["bold"] = bool(cs["body_bold"])
+                    if "body_italic" in cs:
+                        body["italic"] = bool(cs["body_italic"])
+                    if "body_underline" in cs:
+                        body["underline"] = bool(cs["body_underline"])
+                    if cs.get("body_pitch"):
+                        body["pitch"] = cs["body_pitch"]
+    return style
 
 def _require_profile(db: Session) -> UserProfile:
     profile = (
@@ -661,6 +825,129 @@ def save_style(payload: dict):
 def get_templates():
     return list_models()
 
+@router.get("/templates/{model_id}")
+def get_template_detail(model_id: str):
+    if not re.match(r"^[a-zA-Z0-9_]+$", model_id):
+        raise HTTPException(400, "model_id inválido.")
+    dest = MODELS_DIR / f"{model_id}.py"
+    if not dest.exists():
+        raise HTTPException(404, f"Modelo '{model_id}' não encontrado.")
+    from resume_engine.models import get_style
+    return {
+        "style": get_style(model_id),
+        "builtin": model_id in BUILTIN_MODELS,
+        "preference_note": _load_preferences().get(model_id, ""),
+    }
+
+
+@router.put("/templates/{model_id}")
+def update_template(model_id: str, payload: dict):
+    if not re.match(r"^[a-zA-Z0-9_]+$", model_id):
+        raise HTTPException(400, "model_id inválido.")
+    if model_id in BUILTIN_MODELS:
+        raise HTTPException(400, "Modelos nativos não podem ser editados.")
+    dest = MODELS_DIR / f"{model_id}.py"
+    if not dest.exists():
+        raise HTTPException(404, f"Modelo '{model_id}' não encontrado.")
+    style = payload.get("style")
+    if not isinstance(style, dict):
+        raise HTTPException(400, "Campo 'style' obrigatório.")
+    content = (
+        '"""\n'
+        f"Modelo editado pelo usuário: {style.get('name', model_id)}\n"
+        '"""\n\n'
+        "STYLE = " + _dict_to_python_source(style) + "\n"
+    )
+    dest.write_text(content, encoding="utf-8")
+    note = payload.get("preference_note")
+    if note is not None:
+        _save_preference(model_id, str(note))
+    return {"ok": True, "model_id": model_id}
+
+
+@router.post("/preview-style")
+def preview_style_endpoint(payload: dict, db: Session = Depends(get_db)):
+    style = payload.get("style")
+    if not isinstance(style, dict):
+        raise HTTPException(400, "Campo 'style' obrigatório.")
+    profile = _require_profile(db)
+    preview_id = _render_preview(profile, style)
+    if not preview_id:
+        raise HTTPException(500, "Falha ao gerar preview.")
+    return {"preview_id": preview_id}
+
+@router.post("/apply-preference")
+def apply_preference(payload: dict, db: Session = Depends(get_db)):
+    """Usa o Gemma 2 para aplicar uma preferência em linguagem natural ao STYLE."""
+    style = payload.get("style")
+    note = (payload.get("note") or "").strip()
+    if not isinstance(style, dict) or not note:
+        raise HTTPException(400, "Campos 'style' e 'note' são obrigatórios.")
+
+    llm = get_llm()
+    if llm is None:
+        raise HTTPException(503, "Modelo de IA local não encontrado.")
+
+    compact = _compact_style(style)
+
+    prompt = (
+        "Você receberá um currículo em JSON COMPACTO e uma instrução. "
+        "Modifique APENAS os campos abaixo, mantendo a estrutura:\n"
+        "- font: nome de fonte\n"
+        "- body_size: número (pt)\n"
+        "- name: {size, align, has_line, bold, italic, underline}\n"
+        "- contact: {size, align, bold, italic, underline}\n"
+        "- headline: {size, align, bold, italic, underline}\n"
+        "- heading: {size, align, has_line, space_before, space_after, bold, italic, underline}\n"
+        "- sections: lista de {title, keys, body_size, body_bold, body_italic, body_underline, body_pitch} (pode reordenar)\n\n"
+        "REGRAS:\n"
+        "1. Retorne APENAS o JSON compacto modificado.\n"
+        "2. Não adicione nem remova chaves.\n"
+        "3. 'fonte X' → font: 'X'.\n"
+        "4. 'sem linha sob o nome' → name.has_line: false.\n"
+        "5. 'sem linha nas seções' → heading.has_line: false.\n"
+        "6. 'mais espaçamento' → heading.space_before e space_after × 1.3.\n"
+        "7. 'letras maiores/pequenas' → body_size, name.size, heading.size ±20%.\n"
+        "8. Reordenar seções → reordene o array 'sections'.\n"
+        "9. 'tudo à esquerda' → name.align='left', heading.align='left'.\n"
+        "10. 'centralizar nome' → name.align='center'.\n"
+        "11. 'nome em negrito' → name.bold: true.\n"
+        "12. 'contato em itálico' → contact.italic: true.\n"
+        "13. 'sublinhar títulos' → heading.underline: true.\n"
+        "14. 'corpo sem negrito' → todos body_bold: false.\n"
+        "15. 'remover itálico do corpo' → todos body_italic: false.\n\n"
+        f"STYLE compacto atual:\n{json.dumps(compact, ensure_ascii=False)}\n\n"
+        f"Instrução: {note}\n\n"
+        "Responda apenas com o JSON compacto modificado:"
+    )
+    
+    try:
+        output = llm.create_chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=1500,
+            repeat_penalty=1.1,
+        )
+        text = output["choices"][0]["message"]["content"].strip()
+        text = text.replace("```json", "").replace("```", "").strip()
+
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            raise ValueError("A IA não retornou um JSON válido.")
+        new_compact = json.loads(match.group(0))
+
+        new_style = _merge_compact(style, new_compact)
+
+        profile = _require_profile(db)
+        preview_id = _render_preview(profile, new_style)
+
+        return {"style": new_style, "preview_id": preview_id}
+    except json.JSONDecodeError as e:
+        raise HTTPException(500, f"IA retornou JSON inválido: {e}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"Erro: {e}")
 
 @router.post("/generate")
 def generate_resume(model_id: str = "classico", db: Session = Depends(get_db)):
@@ -734,7 +1021,7 @@ def preview_thumbnail(key: str):
             if not doc.page_count:
                 raise HTTPException(404, "Preview vazio.")
             page = doc[0]
-            pix = page.get_pixmap(dpi=80)
+            pix = page.get_pixmap(dpi=120)
             pix.save(str(thumb))
     except HTTPException:
         raise

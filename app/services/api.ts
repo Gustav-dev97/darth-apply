@@ -335,3 +335,23 @@ export async function enhanceDescription(
   });
   return res.enhanced_text;
 }
+
+export async function getTemplateDetail(model_id: string): Promise<{
+  style: any;
+  builtin: boolean;
+  preference_note: string;
+}> {
+  return _req(`${API_BASE}/api/resume/templates/${encodeURIComponent(model_id)}`);
+}
+
+export async function updateTemplate(
+  model_id: string,
+  style: any,
+  preference_note?: string,
+): Promise<void> {
+  await _req<void>(`${API_BASE}/api/resume/templates/${encodeURIComponent(model_id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ style, preference_note }),
+  });
+}

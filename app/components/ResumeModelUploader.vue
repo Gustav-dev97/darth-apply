@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import ResumePreviewModal from "./ResumePreviewModal.vue";
+import StyleEditorModal from "./StyleEditorModal.vue";
 
 const emit = defineEmits<{
     saved: [];
@@ -19,6 +20,7 @@ const metadata = ref<any | null>(null);
 const previewId = ref<string | null>(null);
 const previewTimestamp = ref(Date.now());
 const showPreviewModal = ref(false);
+const showEditor = ref(false);
 const modelName = ref("");
 const modelId = ref("");
 const uploadedFileName = ref("");
@@ -96,6 +98,11 @@ async function analyzeFile(file: File) {
     } finally {
         analyzing.value = false;
     }
+}
+
+function onEditorSaved(style: any, _note: string) {
+    inferredStyle.value = style;
+    showEditor.value = false;
 }
 
 async function saveModel() {
@@ -208,6 +215,9 @@ async function saveModel() {
             </details>
 
             <div class="actions">
+                <button class="btn-secondary" :disabled="saving" @click="showEditor = true">
+                    Ajustar modelo
+                </button>
                 <button class="btn-primary" :disabled="saving" @click="saveModel">
                     {{ saving ? "Salvando…" : "Salvar como novo modelo" }}
                 </button>
@@ -217,6 +227,9 @@ async function saveModel() {
 
         <ResumePreviewModal v-if="showPreviewModal && previewId" :preview-key="previewId" title="Prévia do modelo"
             @close="showPreviewModal = false" />
+
+        <StyleEditorModal v-if="showEditor && inferredStyle" :initial-style="inferredStyle"
+            title="Ajustar modelo antes de salvar" @save="onEditorSaved" @cancel="showEditor = false" />
     </div>
 </template>
 
@@ -470,6 +483,7 @@ async function saveModel() {
     display: flex;
     gap: 0.5rem;
     margin-top: 1rem;
+    flex-wrap: wrap;
 }
 
 .btn-primary {
@@ -489,6 +503,27 @@ async function saveModel() {
 .btn-primary:disabled {
     opacity: 0.6;
     cursor: wait;
+}
+
+.btn-secondary {
+    background: transparent;
+    color: #7a1fa2;
+    border: 1px solid #7a1fa2;
+    padding: 0.6rem 1.1rem;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.95rem;
+    font-weight: 600;
+}
+
+.btn-secondary:hover:not(:disabled) {
+    background: #7a1fa2;
+    color: #fff;
+}
+
+.btn-secondary:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
 }
 
 .btn-ghost {
