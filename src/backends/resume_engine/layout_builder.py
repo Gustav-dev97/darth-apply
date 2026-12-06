@@ -172,6 +172,9 @@ def _twips(points: float) -> int:
 
 # Compressão usada só quando o currículo passa um pouco de uma página (ver build_from_layout)
 _SCALE = {"font": 1.0, "space": 1.0}
+# registro (por geração) dos blocos desenhados: usado para empurrar entradas/seções para a página seguinte
+_REC: list = []
+_CUR = {"column": None}
 
 
 def _para(box, align="left", before=0, after=0, pitch=None, indent=0, hanging=0, right=0):
@@ -411,6 +414,8 @@ def _atomic(function):
             p.paragraph_format.keep_together = True  # nenhum parágrafo é partido entre páginas
         for p in added[:-1]:
             p.paragraph_format.keep_with_next = True
+        if added:
+            _REC.append({"kind": "entry", "column": _CUR["column"], "first": added[0], "last": added[-1]})
     wrapper.__name__ = function.__name__
     return wrapper
 
@@ -706,7 +711,7 @@ def _has_data(key, profile) -> bool:
     }[key])
 
 
-def _plan_sections(profile, layout) -> list[dict]:
+def _plan_sections(profile, layout, user: bool = True) -> list[dict]:
     """Distribui os dados do perfil nas seções do modelo, sem repetir nem perder nada."""
     template_keys = _template_keys(layout)
     used: set[str] = set()
@@ -729,7 +734,8 @@ def _plan_sections(profile, layout) -> list[dict]:
             title = DEFAULT_TITLES[keys[0]] if layout.get("fallback") else section["title"]
             if retitle:
                 title = DEFAULT_TITLES["projects"].upper() if title.isupper() else DEFAULT_TITLES["projects"]
-            planned.append({**section, "title": title, "keys": keys, "use_summary": use_summary})
+            planned.append({**section, "title": title, "keys": keys, "use_summary": use_summary,
+                            "_sid": "|".join(section["keys"])})
 
     in_header = {"objective"} if "objective" not in template_keys else set()
     if "languages" not in template_keys:
@@ -744,7 +750,8 @@ def _plan_sections(profile, layout) -> list[dict]:
         model = model or max(layout["sections"], key=lambda s: len(s["keys"]))
         model = {k: v for k, v in model.items() if k not in ("rule", "row", "span", "cols", "x", "use_summary")}
         title = DEFAULT_TITLES[key].upper() if upper else DEFAULT_TITLES[key]
-        section = {**model, "title": title, "keys": [key], "gaps": {}, "format": {**model["format"]}}
+        section = {**model, "title": title, "keys": [key], "gaps": {}, "format": {**model["format"], },
+                   "_sid": key}
         if not ({"experience", "projects", "volunteer"} & set(model["keys"]) and key in ("projects", "volunteer")):
             section["format"].pop("head", None)  # o cabeçalho de várias linhas é do tipo de seção original
         if not layout["columns"]:
@@ -763,16 +770,53 @@ def _plan_sections(profile, layout) -> list[dict]:
             anchor = anchor if anchor is not None else after(group)
             at = len(planned) if anchor is None else anchor + 1
         planned.insert(at, section)
-    return planned
+    return _user_arrange(planned, layout, hide=True) if user else planned
+
+
+def _user_arrange(planned, layout, hide=True):
+    """Aplica as preferências do usuário: títulos, ordem e (se hide) remove as seções ocultas.
+    Seções que o usuário nunca viu (dados novos) ficam coladas à seção que as antecede no modelo."""
+    prefs = layout.get("prefs") or {}
+    if not prefs:
+        return planned
+    titles, hidden, order = prefs.get("titles", {}), set(prefs.get("hidden", [])), prefs.get("order") or []
+    planned = [{**s, "title": titles.get(s["_sid"], s["title"])} for s in planned]
+    upper = ((prefs.get("roles") or {}).get("heading") or {}).get("uppercase")
+    if upper is not None:  # maiúsculas/minúsculas nos títulos das seções (só nos que o usuário não renomeou)
+        planned = [s if s["_sid"] in titles else
+                   {**s, "title": s["title"].upper() if upper else (s["title"].capitalize() if s["title"].isupper() else s["title"])}
+                   for s in planned]
+    if layout.get("columns") and prefs.get("columns"):  # seção movida para a outra coluna
+        planned = [{**s, "column": prefs["columns"].get(s["_sid"], s.get("column"))} for s in planned]
+    if order and layout.get("grid"):
+        planned = _arrange_grid(planned, order)
+    elif order:
+        groups = []
+        for s in planned:
+            if s["_sid"] in order or not groups:
+                groups.append([s])
+            else:
+                groups[-1].append(s)
+        groups.sort(key=lambda g: order.index(g[0]["_sid"]) if g[0]["_sid"] in order else -1)
+        planned = [s for g in groups for s in g]
+    return [s for s in planned if s["_sid"] not in hidden] if hide else planned
 
 
 def _add_sections(box, profile, layout, sections, width, first_before=None, bleed=False, keep=frozenset()):
     has_languages = any("languages" in s["keys"] for s in sections)
     for index, section in enumerate(sections):
         start = len(box.paragraphs)
+        _CUR["column"] = section.get("column")
         _heading(box, section, layout, first_before if index == 0 else None, bleed=bleed)
         for position, key in enumerate(section["keys"]):
             _render(box, key, profile, section, has_languages, width, position == 0)
+        added = box.paragraphs[start:]
+        wanted = _plain(section["title"])
+        at = next((i for i, p in enumerate(added) if _plain(p.text) == wanted), 0)
+        _REC.append({
+            "kind": "section", "sid": section.get("_sid"), "column": section.get("column"), "first": added[0],
+            "lead": added[at + 1] if at + 1 < len(added) else added[at], "last": added[-1],
+        })
         if section.get("_id", index) in keep:
             # seção que ia ser dividida entre páginas começa na página seguinte (o LibreOffice não respeita
             # de forma confiável uma cadeia longa de "manter com o próximo", então a quebra é explícita)
@@ -814,6 +858,30 @@ def _finish_table(doc, table):
             _drop_first_empty(cell)
     for element in list(table._tbl.iter(qn("w:keepNext"))):  # impede a quebra de página dentro da célula
         element.getparent().remove(element)
+
+
+def _arrange_grid(planned, order):
+    """Grade: a ordem pedida vale para blocos (linhas) e, dentro de uma linha lado a lado, para a posição
+    horizontal: as faixas de posição do modelo são mantidas e redistribuídas na nova ordem."""
+    pos = {sid: i for i, sid in enumerate(order)}
+    ordered = sorted(planned, key=lambda s: pos.get(s["_sid"], -1)) if all(s["_sid"] in pos for s in planned) else None
+    if ordered is None:  # seções novas (que o usuário nunca viu) ficam depois da anterior no modelo
+        slot, last = {}, -1
+        for s in planned:
+            last = pos[s["_sid"]] if s["_sid"] in pos else last + 0.5
+            slot[s["_sid"]] = last
+        ordered = sorted(planned, key=lambda s: slot[s["_sid"]])
+    out, i = [], 0
+    while i < len(ordered):
+        row, run = ordered[i].get("row"), [ordered[i]]
+        while row is not None and i + len(run) < len(ordered) and ordered[i + len(run)].get("row") == row:
+            run.append(ordered[i + len(run)])
+        i += len(run)
+        if len(run) > 1:
+            spans = sorted((s["span"] for s in run), key=lambda sp: sp[0])
+            run = [{**s, "span": spans[k]} for k, s in enumerate(run)]
+        out.extend(run)
+    return out
 
 
 def _add_grid(doc, profile, layout, sections):
@@ -892,6 +960,18 @@ def _cell_setup(cell, width, left, right, fill=None, divider=None):
     tcPr.append(margins)
 
 
+def _cell_height(cell, width) -> float:
+    """Altura estimada (pt) do conteúdo de uma célula: linhas × corpo do texto + espaçamentos."""
+    total = 0.0
+    for p in cell.paragraphs:
+        size = max([r.font.size.pt for r in p.runs if r.font.size] or [10])
+        chars = max(int(width / (size * 0.5)), 1)
+        lines = max(-(-len(p.text) // chars), 1)
+        fmt = p.paragraph_format
+        total += lines * size * 1.25 + (fmt.space_before.pt if fmt.space_before else 0) + (fmt.space_after.pt if fmt.space_after else 0)
+    return total
+
+
 def _row_height(row, points):
     row._tr.get_or_add_trPr().append(_el("trHeight", val=_twips(points), hRule="atLeast"))
 
@@ -922,7 +1002,10 @@ def _two_columns(doc, profile, layout):
             )
     header_height = band["height"] if band else layout["body_top"] - 10
     _row_height(table.rows[0], header_height)
-    _row_height(table.rows[1], page["height"] - header_height - 40)
+    # a linha do corpo preenche o resto da página (para a linha divisória descer até o fim). Se o cabeçalho
+    # real (nome + contatos empilhados) for mais alto que a faixa do modelo, desconta, senão a linha do
+    # corpo não cabe na página 1 e o corpo inteiro cai na página 2.
+    body_row = table.rows[1]
 
     head_left, head_right = table.rows[0].cells
     inner = [widths[i] - sum(pads[i]) for i in range(2)]
@@ -931,6 +1014,9 @@ def _two_columns(doc, profile, layout):
     contact_cell = head_right if (layout["contact"] or {}).get("position") == "right" else head_left
     if "contact" not in _template_keys(layout):
         _add_contact(contact_cell, profile, layout)
+
+    real_header = max(_cell_height(cell, inner[i]) for i, cell in enumerate((head_left, head_right)))
+    _row_height(body_row, page["height"] - max(header_height, real_header) - 40)
 
     sections = _plan_sections(profile, layout)
     for c, column in enumerate(("left", "right")):
@@ -968,9 +1054,10 @@ def _set_background(doc, color: str):
     )
 
 
-def _build(profile, style: dict, keep=frozenset(), order=None):
+def _build(profile, style: dict, keep=frozenset(), order=None, spacers=None):
     layout = style["layout"]
     page = layout["page"]
+    _REC.clear()
     doc = Document()
     normal = doc.styles["Normal"]
     normal.font.name = _safe_font(style["font"])
@@ -1023,10 +1110,57 @@ def _build(profile, style: dict, keep=frozenset(), order=None):
             _run(tail, " ", {"size": 1})
         else:
             _add_sections(doc, profile, layout, sections, width, bleed=True, keep=keep)
+    _finalize(doc, layout, spacers or {})
     doc._planned = [s["title"] for s in sections] if not two else []
     doc._ids = [s["_id"] for s in sections] if not two else []
     doc._keys = [set(s["keys"]) for s in sections] if not two else []
     return doc
+
+
+# ---------------------------------------------------------------- blocos, "começar na página 2" e espaçadores
+
+def _item_matches(text: str, name: str) -> bool:
+    t, name = _plain(text), _plain(name)
+    return t == name or bool(re.match(rf"^{re.escape(name)}\s*(?:[:|(\-]|$)", t))
+
+
+def _resolve_pins(layout) -> list[int]:
+    """Índices (em _REC) dos blocos que o usuário pediu para começar na página 2."""
+    found = []
+    for token in (layout.get("prefs") or {}).get("page2", []):
+        kind, _, name = token.partition(":")
+        for n, rec in enumerate(_REC):
+            if (kind == "sec" and rec["kind"] == "section" and rec.get("sid") == name) or \
+               (kind == "item" and rec["kind"] == "entry" and _item_matches(rec["first"].text, name)):
+                found.append(n)
+                break
+    return found
+
+
+def _finalize(doc, layout, spacers):
+    from docx.text.paragraph import Paragraph
+
+    order = {id(p): i for i, p in enumerate(doc.element.body.iter(qn("w:p")))}
+    pos = lambda rec: order.get(id(rec["first"]._p), 0)
+    doc._recs = list(_REC)
+    doc._pins = _resolve_pins(layout)
+    two, grid = bool(layout["columns"]), bool(layout.get("grid"))
+    if doc._pins and not two and not grid:
+        # coluna única: quebra de página de verdade, só no primeiro bloco pedido (os seguintes já ficam depois dele)
+        rec = _REC[min(doc._pins, key=lambda n: pos(_REC[n]))]
+        first = rec["first"]
+        first.paragraph_format.page_break_before = True
+        first.paragraph_format.space_before = Pt(0)
+    for n, height in (spacers or {}).items():
+        if n >= len(_REC) or height < 2:
+            continue
+        first = _REC[n]["first"]
+        spacer = OxmlElement("w:p")
+        pPr = OxmlElement("w:pPr")
+        pPr.append(_el("spacing", before=0, after=0, line=int(min(height, 1500) * 20), lineRule="exact"))
+        spacer.append(pPr)
+        first._p.addprevious(spacer)
+        first.paragraph_format.space_before = Pt(0)
 
 
 # ---------------------------------------------------------------- paginação
@@ -1081,6 +1215,8 @@ def _plain(text: str) -> str:
 SPLIT_PENALTY = 0.40
 # (fonte, espaçamento): aperta aos poucos, nunca abaixo de 8 pt
 COMPRESSION = [(1.0, 0.85), (0.97, 0.72), (0.94, 0.6), (0.91, 0.5)]
+# com "caber em 1 página" o app aperta mais (a fonte nunca passa de 8 pt)
+COMPRESSION_HARD = COMPRESSION + [(0.88, 0.4), (0.85, 0.3)]
 
 
 def _page_text(pdf):
@@ -1139,7 +1275,9 @@ def _next_step(doc, layout, pdf, keep) -> dict | None:
                       "total": total, "page": part[0][0], "prev": prev, "gap": max(gap, 0.0)})
 
     # 1) subir seções de apoio para o espaço vazio antes de uma seção principal
-    for n, info in enumerate(infos):
+    #    (não mexe se o usuário escolheu a ordem das seções: a escolha dele vale mais)
+    prefs = layout.get("prefs") or {}
+    for n, info in enumerate([] if (prefs.get("order") or prefs.get("no_fill") or prefs.get("page2")) else infos):
         prev = info["prev"]
         if prev is None or info["keys"] <= FILLERS or info["total"] > usable * 0.97:
             continue
@@ -1161,13 +1299,86 @@ def _next_step(doc, layout, pdf, keep) -> dict | None:
             return {"order": rest[:at] + chosen + rest[at:]}
 
     # 2) seção dividida entre páginas que cabe inteira na seguinte
-    for info in infos:
+    for info in ([] if prefs.get("allow_split") else infos):
         prev = info["prev"]
         if info["spans"] < 2 or info["id"] in keep or prev is None:
             continue
         available = limit - prev[2] - info["gap"]
         if info["total"] <= usable * 0.97 and available <= usable * SPLIT_PENALTY:
             return {"keep": info["id"]}
+    return None
+
+
+def _page_lines_x(pdf):
+    """Como _page_text, mas com a posição horizontal: (página, topo, base, texto, x0)."""
+    import pymupdf
+
+    with pymupdf.open(pdf) as rendered:
+        lines = []
+        for number, page in enumerate(rendered):
+            for block in page.get_text("dict")["blocks"]:
+                for line in block.get("lines", []):
+                    text = "".join(s["text"] for s in line["spans"]).strip()
+                    if text:
+                        lines.append((number, line["bbox"][1], line["bbox"][3], _plain(text), line["bbox"][0]))
+        return rendered.page_count, rendered[0].rect.height, lines
+
+
+def _same_line(paragraph_text: str, line_text: str) -> bool:
+    a, b = _plain(paragraph_text)[:16], line_text[:16]
+    return len(b) >= 3 and bool(a) and (line_text.startswith(a) or a.startswith(b))
+
+
+def _cols_step(doc, layout, pdf, spacers) -> tuple[int, float] | None:
+    """Duas colunas: acha, no PDF, um bloco que ficou partido entre páginas (ou um pedido para a página 2)
+    e devolve (índice do bloco, altura do espaçador) que o empurra inteiro para a página seguinte."""
+    pages, height, lines = _page_lines_x(pdf)
+    if not getattr(doc, "_recs", None) or (pages < 2 and not getattr(doc, "_pins", None)):
+        return None
+    prefs = layout.get("prefs") or {}
+    usable, limit = height - 60, height
+    split = layout["columns"]["split"] - 2
+    order = {id(p): i for i, p in enumerate(doc.element.body.iter(qn("w:p")))}
+    for column in ("left", "right"):
+        col = [l for l in lines if (l[4] < split) == (column == "left")]
+        recs = sorted((n for n, r in enumerate(doc._recs) if r["column"] == column),
+                      key=lambda n: (order.get(id(doc._recs[n]["first"]._p), 0), doc._recs[n]["kind"] != "section"))
+        placed, cursor = [], 0
+        for n in recs:
+            rec = doc._recs[n]
+            i = next((k for k in range(cursor, len(col)) if _same_line(rec["first"].text, col[k][3])), None)
+            if i is None:
+                continue
+            cursor = i
+            lead = next((k for k in range(i, len(col)) if _same_line(rec.get("lead", rec["last"]).text, col[k][3])), i)
+            last = next((k for k in range(lead, len(col)) if _same_line(rec["last"].text, col[k][3])), lead)
+            placed.append({"n": n, "i": i, "lead": lead, "last": last, "rec": rec})
+        pins = [p for p in placed if p["n"] in getattr(doc, "_pins", [])]
+        for number, info in enumerate(placed):
+            end = next((q["i"] for q in placed[number + 1:] if q["i"] > info["last"]), len(col))
+            part = col[info["i"]:end]
+            span = sorted({l[0] for l in part})
+            total = sum(max(l[2] for l in part if l[0] == s) - min(l[1] for l in part if l[0] == s) for s in span)
+            first_line, prev = col[info["i"]], (col[info["i"] - 1] if info["i"] else None)
+            same_page_prev = prev is not None and prev[0] == first_line[0]
+            room = limit - prev[2] if same_page_prev else 0
+            n = info["n"]
+            # espaçador que já existe: confere se foi demais (sobrou vazio no topo da página 2) ou de menos
+            if n in spacers:
+                page_top = min((l[1] for l in lines if l[0] == first_line[0]), default=0)
+                if first_line[0] >= 1 and first_line[1] - page_top > 30:
+                    return n, max(spacers[n] - (first_line[1] - page_top - 8), 0)
+                if first_line[0] == 0 and room > 12:
+                    return n, spacers[n] + max(room - 8, 6)
+                continue
+            wants_p2 = bool(pins) and info is pins[0] and first_line[0] == 0
+            split_entry = info["rec"]["kind"] == "entry" and col[info["i"]][0] != col[info["last"]][0]
+            orphan = col[info["i"]][0] != col[info["lead"]][0]
+            split_sec = (info["rec"]["kind"] == "section" and len(span) >= 2 and not prefs.get("allow_split")
+                         and total <= usable * 0.97 and room <= usable * SPLIT_PENALTY)
+            if (wants_p2 or split_entry or orphan or split_sec) and total <= usable * 0.97 and same_page_prev:
+                if wants_p2 or room > 12:
+                    return n, max(room - 8, 4)
     return None
 
 
@@ -1184,6 +1395,9 @@ def build_from_layout(profile, style: dict, paginate: bool = True):
     2. nenhuma entrada (cargo, projeto, curso) é partida entre páginas;
     3. uma seção que começaria no fim da página e terminaria na outra vai inteira para a seguinte,
        mas só se isso não deixar um buraco grande na página anterior."""
+    from .layout_prefs import apply_prefs
+
+    style = apply_prefs(style)  # preferências do usuário por cima do layout medido
     keep: set[int] = set()
     _SCALE.update(font=1.0, space=1.0)
     doc = _build(profile, style, keep)
@@ -1201,8 +1415,10 @@ def build_from_layout(profile, style: dict, paginate: bool = True):
             if not pdf:
                 return doc
             pages, used = _overflow(pdf, top)
-            if pages == 2 and used <= usable * 0.30:
-                for font, space in COMPRESSION:
+            rules = layout.get("prefs") or {}
+            hard = bool(rules.get("one_page"))
+            if pages == 2 and used <= usable * (0.65 if hard else 0.30) and (hard or not rules.get("page2")):
+                for font, space in (COMPRESSION_HARD if hard else COMPRESSION):
                     if style["body_size"] * font < 8:
                         continue
                     _SCALE.update(font=font, space=space)
@@ -1211,7 +1427,22 @@ def build_from_layout(profile, style: dict, paginate: bool = True):
                     if path and _overflow(path, top)[0] == 1:
                         return trial
                 _SCALE.update(font=1.0, space=1.0)
-            if two or layout.get("grid"):
+            if layout.get("grid"):
+                return doc
+            if two:
+                spacers: dict[int, float] = {}
+                baseline = doc
+                for _ in range(10):
+                    pdf = _render_pdf(doc, folder)
+                    step = _cols_step(doc, layout, pdf, spacers) if pdf else None
+                    if step is None:
+                        break
+                    spacers[step[0]] = step[1]
+                    doc = _build(profile, style, keep, None, spacers)
+                if doc is not baseline:
+                    final = _render_pdf(doc, folder)
+                    if not final or _overflow(final, top)[0] > max(pages, 2):
+                        return baseline  # empurrar blocos criou páginas demais: fica com a versão original
                 return doc
             original, order = doc, None
             for _ in range(6):
