@@ -3,16 +3,19 @@ Profile endpoints.
 
 Darth Apply is a single-user, local-first app, so there is exactly one
 profile per installation. Endpoints for experiences, educations, skills,
-links, projects and courses are sub-resources of /api/profile.
+links, projects, courses, languages and awards are sub-resources of
+/api/profile.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session, selectinload
 
 from db import (
+    Award,
     Course,
     Education,
     Experience,
+    Language,
     Link,
     Project,
     Skill,
@@ -21,12 +24,16 @@ from db import (
 )
 
 from .schemas import (
+    AwardCreate,
+    AwardRead,
     CourseCreate,
     CourseRead,
     EducationCreate,
     EducationRead,
     ExperienceCreate,
     ExperienceRead,
+    LanguageCreate,
+    LanguageRead,
     LinkCreate,
     LinkRead,
     ProjectCreate,
@@ -65,6 +72,8 @@ def get_profile(db: Session = Depends(get_db)):
             selectinload(UserProfile.links),
             selectinload(UserProfile.projects),
             selectinload(UserProfile.courses),
+            selectinload(UserProfile.languages),
+            selectinload(UserProfile.awards),
         )
         .first()
     )
@@ -96,7 +105,8 @@ def _validate_experience_dates(start_date, end_date, is_current):
         return None
     if end_date and start_date > end_date:
         raise HTTPException(
-            status_code=400, detail="end_date must be greater than or equal to start_date"
+            status_code=400,
+            detail="end_date must be greater than or equal to start_date",
         )
     return end_date
 
@@ -155,7 +165,8 @@ def _validate_education_dates(start_date, end_date, is_current):
         return None
     if end_date and start_date > end_date:
         raise HTTPException(
-            status_code=400, detail="end_date must be greater than or equal to start_date"
+            status_code=400,
+            detail="end_date must be greater than or equal to start_date",
         )
     return end_date
 
@@ -209,9 +220,7 @@ def delete_education(edu_id: int, db: Session = Depends(get_db)):
 # --- Skill CRUD --------------------------------------------------------------
 
 
-@router.post(
-    "/skills", response_model=SkillRead, status_code=status.HTTP_201_CREATED
-)
+@router.post("/skills", response_model=SkillRead, status_code=status.HTTP_201_CREATED)
 def create_skill(payload: SkillCreate, db: Session = Depends(get_db)):
     profile = _require_profile(db)
     skill = Skill(profile_id=profile.id, **payload.dict())
@@ -222,9 +231,7 @@ def create_skill(payload: SkillCreate, db: Session = Depends(get_db)):
 
 
 @router.put("/skills/{skill_id}", response_model=SkillRead)
-def update_skill(
-    skill_id: int, payload: SkillCreate, db: Session = Depends(get_db)
-):
+def update_skill(skill_id: int, payload: SkillCreate, db: Session = Depends(get_db)):
     skill = db.query(Skill).filter(Skill.id == skill_id).first()
     if not skill:
         raise HTTPException(status_code=404, detail="Skill not found")
@@ -248,9 +255,7 @@ def delete_skill(skill_id: int, db: Session = Depends(get_db)):
 # --- Link CRUD ---------------------------------------------------------------
 
 
-@router.post(
-    "/links", response_model=LinkRead, status_code=status.HTTP_201_CREATED
-)
+@router.post("/links", response_model=LinkRead, status_code=status.HTTP_201_CREATED)
 def create_link(payload: LinkCreate, db: Session = Depends(get_db)):
     profile = _require_profile(db)
     link = Link(profile_id=profile.id, **payload.dict())
@@ -298,9 +303,7 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
 # --- Course CRUD -------------------------------------------------------------
 
 
-@router.post(
-    "/courses", response_model=CourseRead, status_code=status.HTTP_201_CREATED
-)
+@router.post("/courses", response_model=CourseRead, status_code=status.HTTP_201_CREATED)
 def create_course(payload: CourseCreate, db: Session = Depends(get_db)):
     profile = _require_profile(db)
     course = Course(profile_id=profile.id, **payload.dict())
@@ -316,5 +319,79 @@ def delete_course(course_id: int, db: Session = Depends(get_db)):
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
     db.delete(course)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Language CRUD -----------------------------------------------------------
+
+
+@router.post(
+    "/languages", response_model=LanguageRead, status_code=status.HTTP_201_CREATED
+)
+def create_language(payload: LanguageCreate, db: Session = Depends(get_db)):
+    profile = _require_profile(db)
+    lang = Language(profile_id=profile.id, **payload.dict())
+    db.add(lang)
+    db.commit()
+    db.refresh(lang)
+    return lang
+
+
+@router.put("/languages/{lang_id}", response_model=LanguageRead)
+def update_language(
+    lang_id: int, payload: LanguageCreate, db: Session = Depends(get_db)
+):
+    lang = db.query(Language).filter(Language.id == lang_id).first()
+    if not lang:
+        raise HTTPException(status_code=404, detail="Language not found")
+    for field, value in payload.dict().items():
+        setattr(lang, field, value)
+    db.commit()
+    db.refresh(lang)
+    return lang
+
+
+@router.delete("/languages/{lang_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_language(lang_id: int, db: Session = Depends(get_db)):
+    lang = db.query(Language).filter(Language.id == lang_id).first()
+    if not lang:
+        raise HTTPException(status_code=404, detail="Language not found")
+    db.delete(lang)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Award CRUD --------------------------------------------------------------
+
+
+@router.post("/awards", response_model=AwardRead, status_code=status.HTTP_201_CREATED)
+def create_award(payload: AwardCreate, db: Session = Depends(get_db)):
+    profile = _require_profile(db)
+    award = Award(profile_id=profile.id, **payload.dict())
+    db.add(award)
+    db.commit()
+    db.refresh(award)
+    return award
+
+
+@router.put("/awards/{award_id}", response_model=AwardRead)
+def update_award(award_id: int, payload: AwardCreate, db: Session = Depends(get_db)):
+    award = db.query(Award).filter(Award.id == award_id).first()
+    if not award:
+        raise HTTPException(status_code=404, detail="Award not found")
+    for field, value in payload.dict().items():
+        setattr(award, field, value)
+    db.commit()
+    db.refresh(award)
+    return award
+
+
+@router.delete("/awards/{award_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_award(award_id: int, db: Session = Depends(get_db)):
+    award = db.query(Award).filter(Award.id == award_id).first()
+    if not award:
+        raise HTTPException(status_code=404, detail="Award not found")
+    db.delete(award)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

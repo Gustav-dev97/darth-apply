@@ -2,7 +2,8 @@
 ORM models for Darth Apply.
 
 `user_profile` is the root entity. Its child collections (experiences,
-educations, skills, links, projects, courses) cascade-delete when the profile is removed.
+educations, skills, links, projects, courses, languages, awards) cascade-delete
+when the profile is removed.
 """
 
 from datetime import date, datetime
@@ -62,6 +63,14 @@ class UserProfile(Base):
         back_populates="profile",
         cascade="all, delete-orphan",
         order_by="Course.completion_date.desc()",
+    )
+    languages: Mapped[list["Language"]] = relationship(
+        back_populates="profile",
+        cascade="all, delete-orphan",
+    )
+    awards: Mapped[list["Award"]] = relationship(
+        back_populates="profile",
+        cascade="all, delete-orphan",
     )
 
 
@@ -158,3 +167,40 @@ class Course(Base):
     description: Mapped[str | None] = mapped_column(String, nullable=True)
 
     profile: Mapped["UserProfile"] = relationship(back_populates="courses")
+
+
+class Language(Base):
+    __tablename__ = "language"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(
+        ForeignKey("user_profile.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(100))  # "Inglês", "Libras"
+    level: Mapped[str | None] = mapped_column(
+        String(80), nullable=True
+    )  # "Fluente (C1)"
+    details: Mapped[str | None] = mapped_column(
+        String(300), nullable=True
+    )  # "Cambridge B2, 2023"
+
+    profile: Mapped["UserProfile"] = relationship(back_populates="languages")
+
+
+class Award(Base):
+    __tablename__ = "award"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    profile_id: Mapped[int] = mapped_column(
+        ForeignKey("user_profile.id", ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(200))  # "1º lugar — Hackathon X"
+    issuer: Mapped[str | None] = mapped_column(
+        String(200), nullable=True
+    )  # "Google", "SENAI"
+    date: Mapped[str | None] = mapped_column(
+        String(60), nullable=True
+    )  # "2023", "Março 2023"
+    description: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    profile: Mapped["UserProfile"] = relationship(back_populates="awards")

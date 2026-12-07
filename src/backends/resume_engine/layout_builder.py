@@ -174,11 +174,15 @@ def _twips(points: float) -> int:
 _SCALE = {"font": 1.0, "space": 1.0}
 # registro (por geração) dos blocos desenhados: usado para empurrar entradas/seções para a página seguinte
 _REC: list = []
-_CUR = {"column": None}
+_CUR = {"column": None, "sid": "header"}
+_TAG: dict = {}   # id(parágrafo) -> id da seção (e papel), para os ajustes livres (layout_ops)
+_TAG_KEEP: list = []  # mantém os parágrafos vivos para que o id() continue valendo
 
 
 def _para(box, align="left", before=0, after=0, pitch=None, indent=0, hanging=0, right=0):
     p = box.add_paragraph()
+    _TAG[id(p._p)] = _CUR.get("sid", "header")
+    _TAG_KEEP.append(p)
     p.alignment = ALIGN[align]
     f = p.paragraph_format
     space = _SCALE["space"]
@@ -373,6 +377,7 @@ def _heading(box, section, layout, first_before=None, bleed=False):
     if style["line_below"]:
         after -= style["line_below"]["width"] + 1
     p = _para(box, style["align"], before=before, after=after)
+    _TAG[("role", id(p._p))] = "heading"
     p.paragraph_format.keep_with_next = True
     _run(p, title, style)
     if style["line_below"]:
@@ -606,7 +611,9 @@ def _render(box, key, profile, section, has_languages, width, first):
                 received = _pick(item, "date", "received_at", "year", "awarded_at", default=None)
                 when_text = str(getattr(received, "year", received)) if received else ""
                 text = _pick(item, "description")
-            p = _text_para(box, {**body, "justify": False}, body.get("bullet", ""), indent=0)
+            first_mark = (section["format"].get("title") or {}).get("bullet") if section["format"].get("title") \
+                else body.get("title_bullet", body.get("bullet", ""))
+            p = _text_para(box, {**body, "justify": False}, first_mark, indent=0)
             _run(p, title, body, bold=True)
             meta = ", ".join(v for v in (issuer, when_text) if v)
             if meta:
@@ -807,6 +814,7 @@ def _add_sections(box, profile, layout, sections, width, first_before=None, blee
     for index, section in enumerate(sections):
         start = len(box.paragraphs)
         _CUR["column"] = section.get("column")
+        _CUR["sid"] = section.get("_sid", "header")
         _heading(box, section, layout, first_before if index == 0 else None, bleed=bleed)
         for position, key in enumerate(section["keys"]):
             _render(box, key, profile, section, has_languages, width, position == 0)
@@ -898,12 +906,14 @@ def _add_grid(doc, profile, layout, sections):
         i += len(group)
 
         if len(group) > 1:
+            _CUR["sid"] = "|".join(group[0]["keys"])
             starts = [max(s["span"][0], left) for s in group]
             widths = [b - a for a, b in zip(starts, starts[1:] + [right])]
             widths[0] += starts[0] - left
             pads = [(starts[0] - left if n == 0 else 0, 8) for n in range(len(group))]
             table = _table(doc, widths, pads)
             for cell, section, width in zip(table.rows[0].cells, group, widths):
+                _CUR["sid"] = section.get("_sid", "header")
                 _heading(cell, section, layout)
                 for position, key in enumerate(section["keys"]):
                     _render(cell, key, profile, section, has_languages, width, position == 0)
@@ -911,6 +921,7 @@ def _add_grid(doc, profile, layout, sections):
             continue
 
         section = group[0]
+        _CUR["sid"] = section.get("_sid", "header")
         _heading(doc, section, layout, bleed=True)
         keys = section["keys"]
         cols = section.get("cols") or []
@@ -1058,6 +1069,9 @@ def _build(profile, style: dict, keep=frozenset(), order=None, spacers=None):
     layout = style["layout"]
     page = layout["page"]
     _REC.clear()
+    _TAG.clear()
+    _TAG_KEEP.clear()
+    _CUR["sid"] = "header"
     doc = Document()
     normal = doc.styles["Normal"]
     normal.font.name = _safe_font(style["font"])
@@ -1111,6 +1125,12 @@ def _build(profile, style: dict, keep=frozenset(), order=None, spacers=None):
         else:
             _add_sections(doc, profile, layout, sections, width, bleed=True, keep=keep)
     _finalize(doc, layout, spacers or {})
+    ops = (layout.get("prefs") or {}).get("ops")
+    doc._ops_hits = []
+    if ops:
+        from resume_engine.layout_ops import apply_ops, sanitize_ops
+
+        doc._ops_hits = apply_ops(doc, sanitize_ops(ops), _TAG)
     doc._planned = [s["title"] for s in sections] if not two else []
     doc._ids = [s["_id"] for s in sections] if not two else []
     doc._keys = [set(s["keys"]) for s in sections] if not two else []
@@ -1464,3 +1484,11 @@ def build_from_layout(profile, style: dict, paginate: bool = True):
     finally:
         _SCALE.update(font=1.0, space=1.0)
     return doc
+
+
+def ops_overview(profile, style: dict, limit=60) -> list[str]:
+    """Resumo do currículo (seção | tipo de linha | texto) para a IA saber onde mexer."""
+    from resume_engine.layout_ops import outline
+
+    doc = _build(profile, style)
+    return outline(doc, _TAG, limit)

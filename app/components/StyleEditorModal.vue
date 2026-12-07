@@ -254,6 +254,26 @@ function renameSection(s: any, value: string) {
   if (!Object.keys(prefs.titles).length) delete prefs.titles;
   s.title = value.trim() || s.default;
 }
+// ---- ajustes livres criados pela IA (prefs.ops)
+const aiOps = computed<any[]>(() => (prefs.ops as any[]) || []);
+function removeOp(index: number) {
+  const list = aiOps.value.filter((_, i) => i !== index);
+  if (list.length) prefs.ops = list; else delete prefs.ops;
+}
+// ---- marcadores por seção (descrição / título / recuo)
+const marksScope = ref("");
+const MARK_OPTIONS = [["", "Padrão do modelo"], ["none", "Nenhum"], ["•", "• bolinha"], ["-", "- traço"], ["▪", "▪ quadrado"]];
+const markSpec = computed<any>(() => (prefs.marks || {})[marksScope.value] || {});
+function setMark(field: "desc" | "title" | "indent", value: any) {
+  const scope = marksScope.value;
+  if (!scope) return;
+  const marks = { ...(prefs.marks || {}) };
+  const spec = { ...(marks[scope] || {}) };
+  if (value === "" || value === null || Number.isNaN(value)) delete spec[field];
+  else spec[field] = value;
+  if (Object.keys(spec).length) marks[scope] = spec; else delete marks[scope];
+  if (Object.keys(marks).length) prefs.marks = marks; else delete prefs.marks;
+}
 // ---- "começar na página 2" (seções e itens)
 const pageTwo = computed<string[]>(() => (prefs.page2 as string[]) || []);
 function togglePageTwo(token: string) {
@@ -424,6 +444,44 @@ onUnmounted(() => {
             </label>
             <label class="checkbox-option"><input type="checkbox" :checked="lineOn('name_line')" @change="(e: any) => (prefs.name_line = e.target.checked)" /> Linha abaixo do nome</label>
             <label class="checkbox-option"><input type="checkbox" :checked="lineOn('heading_line')" @change="(e: any) => (prefs.heading_line = e.target.checked)" /> Linha nos títulos das seções</label>
+          </section>
+
+          <!-- Ajustes livres da IA -->
+          <section v-if="aiOps.length" class="form-group">
+            <h4>Ajustes personalizados (IA)</h4>
+            <ul class="section-list">
+              <li v-for="(op, i) in aiOps" :key="i" class="section-row">
+                <span class="section-title" style="padding:.25rem">{{ op.label }}</span>
+                <button class="tb-btn" title="Remover este ajuste" @click="removeOp(i)">✕</button>
+              </li>
+            </ul>
+            <p class="helper">Cada pedido que não vira um botão do editor é guardado aqui. Remova para desfazer só aquele ajuste.</p>
+          </section>
+
+          <!-- Marcadores por seção -->
+          <section v-if="sections.length" class="form-group">
+            <h4>Marcadores e recuo (por seção)</h4>
+            <select v-model="marksScope" class="mark-select">
+              <option value="">Escolha uma seção…</option>
+              <option v-for="s in sections" :key="s.id" :value="s.id">{{ s.title }}</option>
+            </select>
+            <template v-if="marksScope">
+              <label class="field-row">Marcador da descrição
+                <select :value="markSpec.desc || ''" @change="(e: any) => setMark('desc', e.target.value)">
+                  <option v-for="o in MARK_OPTIONS" :key="o[0]" :value="o[0]">{{ o[1] }}</option>
+                </select>
+              </label>
+              <label class="field-row">Marcador do título de cada item
+                <select :value="markSpec.title || ''" @change="(e: any) => setMark('title', e.target.value)">
+                  <option v-for="o in MARK_OPTIONS" :key="o[0]" :value="o[0]">{{ o[1] }}</option>
+                </select>
+              </label>
+              <label class="field-row">Recuo da descrição (pt)
+                <input type="number" min="0" max="80" step="2" :value="markSpec.indent ?? ''" placeholder="padrão"
+                  @change="(e: any) => setMark('indent', e.target.value === '' ? '' : Number(e.target.value))" />
+              </label>
+            </template>
+            <p class="helper">Também dá para pedir pela IA: “remova a seta da descrição da premiação”.</p>
           </section>
 
           <!-- Seções -->

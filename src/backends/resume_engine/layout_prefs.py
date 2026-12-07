@@ -15,6 +15,7 @@ Esquema (tudo opcional; só o que difere do padrão é guardado):
   name_line / heading_line   True/False (linha sob o nome / entre as seções)
   order / hidden / titles    ordem, seções ocultas e títulos trocados (por id de seção)
   one_page / no_fill / allow_split   regras de paginação
+  marks   {id da seção ou '*': {desc, title (marcador), indent (pt)}}
   page2   lista de 'sec:ID' ou 'item:nome' que devem começar na página 2
 """
 
@@ -119,6 +120,29 @@ def sanitize_prefs(raw) -> dict:
         clean = {k: v for k, v in clean.items() if k and v}
         if clean:
             prefs["titles"] = clean
+    if raw.get("ops"):
+        from resume_engine.layout_ops import sanitize_ops
+
+        ops = sanitize_ops(raw["ops"])
+        if ops:
+            prefs["ops"] = ops
+    marks = raw.get("marks")
+    if isinstance(marks, dict):
+        clean = {}
+        for scope, spec in list(marks.items())[:40]:
+            scope = _text(scope, 80)
+            if not scope or not isinstance(spec, dict):
+                continue
+            item = {}
+            for field in ("desc", "title"):
+                if spec.get(field) in BULLETS:
+                    item[field] = spec[field]
+            if isinstance(spec.get("indent"), (int, float)) and not isinstance(spec["indent"], bool):
+                item["indent"] = round(min(max(float(spec["indent"]), 0.0), 80.0), 1)
+            if item:
+                clean[scope] = item
+        if clean:
+            prefs["marks"] = clean
     columns = raw.get("columns")
     if isinstance(columns, dict):
         clean = {_text(k, 80): v for k, v in list(columns.items())[:40] if v in ("left", "right")}
@@ -138,6 +162,13 @@ def merge_prefs(base: dict, patch: dict) -> dict:
                 roles.setdefault(name, {}).update(props)
         elif key in ("titles", "columns") and isinstance(value, dict):
             out.setdefault(key, {}).update(value)
+        elif key == "ops" and isinstance(value, list):
+            have = out.setdefault("ops", [])
+            have += [op for op in value if op not in have]
+        elif key == "marks" and isinstance(value, dict):
+            marks = out.setdefault("marks", {})
+            for scope, spec in value.items():
+                marks.setdefault(scope, {}).update(spec or {})
         elif value is None:
             out.pop(key, None)
         else:
@@ -252,6 +283,20 @@ def apply_prefs(style: dict) -> dict:
         for section in layout["sections"]:
             if (section.get("body") or {}).get("bullet"):
                 section["body"]["bullet"] = char
+
+    for scope, spec in (prefs.get("marks") or {}).items():  # marcadores/recuo só da descrição ou só do título, por seção
+        for section in layout["sections"]:
+            if scope not in ("*", "|".join(section.get("keys") or [])):
+                continue
+            body, fmt = section.setdefault("body", {}), section.setdefault("format", {})
+            if "desc" in spec:
+                body.setdefault("title_bullet", body.get("bullet", ""))  # o título do item mantém o marcador de antes
+                body["bullet"] = "" if spec["desc"] == "none" else spec["desc"]
+            if "indent" in spec:
+                body["indent"] = spec["indent"]
+            if "title" in spec:
+                title = fmt.get("title") or {**body, "bold": True, "uppercase": False, "suffix": ""}
+                fmt["title"] = {**title, "bullet": "" if spec["title"] == "none" else spec["title"]}
 
     width = layout["page"]["width"] - layout["page"]["left"] - layout["page"]["right"]
     if prefs.get("name_line") is not None and isinstance(layout.get("name"), dict):

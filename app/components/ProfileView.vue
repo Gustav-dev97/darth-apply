@@ -7,6 +7,8 @@ import CourseList from "./CourseList.vue";
 import SkillList from "./SkillList.vue";
 import LinkList from "./LinkList.vue";
 import ProjectList from "./ProjectList.vue";
+import LanguagesList from "./LanguagesList.vue";
+import AwardsList from "./AwardsList.vue";
 import ResumeGenerator from "./ResumeGenerator.vue";
 
 type Tab =
@@ -16,6 +18,8 @@ type Tab =
   | "courses"
   | "projects"
   | "skills"
+  | "languages"
+  | "awards"
   | "links"
   | "resume";
 
@@ -28,6 +32,8 @@ const tabs: { key: Tab; label: string }[] = [
   { key: "courses", label: "Cursos" },
   { key: "projects", label: "Projetos" },
   { key: "skills", label: "Habilidades" },
+  { key: "languages", label: "Idiomas" },
+  { key: "awards", label: "Reconhecimentos" },
   { key: "links", label: "Links" },
   { key: "resume", label: "Currículo" },
 ];
@@ -47,6 +53,8 @@ const tabs: { key: Tab; label: string }[] = [
       <CourseList v-else-if="active === 'courses'" />
       <ProjectList v-else-if="active === 'projects'" />
       <SkillList v-else-if="active === 'skills'" />
+      <LanguagesList v-else-if="active === 'languages'" />
+      <AwardsList v-else-if="active === 'awards'" />
       <LinkList v-else-if="active === 'links'" />
       <ResumeGenerator v-else-if="active === 'resume'" />
     </section>

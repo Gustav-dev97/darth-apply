@@ -98,6 +98,34 @@ export interface CourseInput {
   description?: string | null;
 }
 
+export interface Language {
+  id: number;
+  name: string;
+  level: string | null;
+  details: string | null;
+}
+
+export interface LanguageInput {
+  name: string;
+  level?: string | null;
+  details?: string | null;
+}
+
+export interface Award {
+  id: number;
+  title: string;
+  issuer: string | null;
+  date: string | null;
+  description: string | null;
+}
+
+export interface AwardInput {
+  title: string;
+  issuer?: string | null;
+  date?: string | null;
+  description?: string | null;
+}
+
 export interface UserProfile {
   id: number;
   full_name: string;
@@ -115,6 +143,8 @@ export interface UserProfile {
   links: Link[];
   projects: Project[];
   courses: Course[];
+  languages: Language[];
+  awards: Award[];
 }
 
 export interface UserProfileInput {
@@ -289,6 +319,50 @@ export async function createCourse(input: CourseInput): Promise<Course> {
 
 export async function deleteCourse(id: number): Promise<void> {
   await _req<void>(`${API_BASE}/api/profile/courses/${id}`, { method: "DELETE" });
+}
+
+// --- Language ----------------------------------------------------------------
+
+export async function createLanguage(input: LanguageInput): Promise<Language> {
+  return _req<Language>(`${API_BASE}/api/profile/languages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateLanguage(id: number, input: LanguageInput): Promise<Language> {
+  return _req<Language>(`${API_BASE}/api/profile/languages/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteLanguage(id: number): Promise<void> {
+  await _req<void>(`${API_BASE}/api/profile/languages/${id}`, { method: "DELETE" });
+}
+
+// --- Award -------------------------------------------------------------------
+
+export async function createAward(input: AwardInput): Promise<Award> {
+  return _req<Award>(`${API_BASE}/api/profile/awards`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateAward(id: number, input: AwardInput): Promise<Award> {
+  return _req<Award>(`${API_BASE}/api/profile/awards/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteAward(id: number): Promise<void> {
+  await _req<void>(`${API_BASE}/api/profile/awards/${id}`, { method: "DELETE" });
 }
 
 // --- Resume / AI -------------------------------------------------------------

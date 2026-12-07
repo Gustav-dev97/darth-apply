@@ -68,10 +68,10 @@ async function improveSummary() {
     // 1. Pede para a IA melhorar
     const enhanced = await enhanceSummary(form.value.summary);
     form.value.summary = enhanced;
-    
+
     // 2. Salva automaticamente no banco
     await saveToDb();
-    
+
     success.value = "Resumo aprimorado e salvo com sucesso!";
   } catch (e: any) {
     error.value = e?.message ?? String(e);
@@ -133,11 +133,7 @@ onMounted(load);
 
       <div class="field">
         <label>Headline</label>
-        <input
-          v-model="form.headline"
-          maxlength="300"
-          placeholder="Ex.: Desenvolvedor Back-end Python"
-        />
+        <input v-model="form.headline" maxlength="300" placeholder="Ex.: Desenvolvedor Back-end Python" />
       </div>
 
       <div class="field">
@@ -169,20 +165,55 @@ onMounted(load);
   padding: 1.5rem;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
-.profile-form h2 { margin-top: 0; }
-.field { display: flex; flex-direction: column; margin-bottom: 0.9rem; }
-.label-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.25rem; }
-.field label { font-size: 0.85rem; font-weight: 600; color: #333; }
-.field input, .field textarea {
+
+.profile-form h2 {
+  margin-top: 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0.9rem;
+}
+
+.label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.25rem;
+}
+
+.field label {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #333;
+}
+
+.field input,
+.field textarea {
   padding: 0.5rem;
   border: 1px solid #ccc;
   border-radius: 4px;
   font-size: 0.95rem;
   font-family: inherit;
 }
-.field input:focus, .field textarea:focus { outline: 2px solid #7a1fa2; border-color: transparent; }
-.row { display: grid; grid-template-columns: 2fr 2fr 1fr; gap: 0.75rem; }
-.field-narrow input { text-transform: uppercase; max-width: 100px; }
+
+.field input:focus,
+.field textarea:focus {
+  outline: 2px solid #7a1fa2;
+  border-color: transparent;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 2fr 2fr 1fr;
+  gap: 0.75rem;
+}
+
+.field-narrow input {
+  text-transform: uppercase;
+  max-width: 100px;
+}
 
 /* Botão de IA */
 .btn-ai {
@@ -194,13 +225,23 @@ onMounted(load);
   font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
   transition: transform 0.1s;
 }
-.btn-ai:hover:not(:disabled) { transform: scale(1.05); }
-.btn-ai:disabled { opacity: 0.6; cursor: wait; }
 
-.actions { margin-top: 1rem; }
+.btn-ai:hover:not(:disabled) {
+  transform: scale(1.05);
+}
+
+.btn-ai:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.actions {
+  margin-top: 1rem;
+}
+
 .actions button {
   background: #1f1f1f;
   color: #fff;
@@ -210,9 +251,26 @@ onMounted(load);
   font-size: 1rem;
   cursor: pointer;
 }
-.actions button:hover:not(:disabled) { background: #333; }
-.actions button:disabled { opacity: 0.6; cursor: wait; }
-.msg { margin-top: 1rem; font-size: 0.9rem; }
-.msg.error { color: #b00020; }
-.msg.success { color: #1b7a2e; }
+
+.actions button:hover:not(:disabled) {
+  background: #333;
+}
+
+.actions button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.msg {
+  margin-top: 1rem;
+  font-size: 0.9rem;
+}
+
+.msg.error {
+  color: #b00020;
+}
+
+.msg.success {
+  color: #1b7a2e;
+}
 </style>

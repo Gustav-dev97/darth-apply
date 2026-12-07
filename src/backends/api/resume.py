@@ -798,50 +798,6 @@ def style_editor(payload: dict, db: Session = Depends(get_db)):
     return editor_payload(_require_profile(db), style)
 
 
-def _llm_patch(llm, text: str, roles: dict, sections: list) -> dict:
-    """Gemma 2 só traduz o pedido para o esquema de preferências; quem aplica e valida é o motor."""
-    prompt = (
-        "Converta o pedido do usuário em um JSON de preferências de currículo. Use SOMENTE estas chaves "
-        "(omita as que não forem pedidas):\n"
-        '- "font": nome da fonte para todo o currículo\n'
-        '- "roles": {papel: {"font","size"(pt),"bold","italic","underline","uppercase"(bool),"color"("#rrggbb"),"align"("left"|"center"|"right"|"justify")}}\n'
-        f"  papéis: {', '.join(roles)}\n"
-        '- "scale": 0.8-1.25 (tamanho geral do texto), "spacing": 0.5-2 (espaço entre blocos), "line_height": 0.85-1.5, "margins": 0.5-1.6\n'
-        '- "bullet": "•" | "-" | "▪" | "none"\n'
-        '- "name_line": bool, "heading_line": bool\n'
-        f'- "order": lista com TODOS os ids de seção na ordem desejada (ids atuais: {[s["id"] for s in sections]})\n'
-        '- "hidden": lista de ids de seção a ocultar, "titles": {id: novo título}\n'
-        '- "page2": lista com "sec:<id da seção>" ou "item:<nome exato do item>" que devem começar na página 2\n'
-        '- "one_page": true (forçar 1 página), "no_fill": true (não preencher espaço da página 1), "allow_split": true (permitir dividir seções entre páginas)\n'
-        "Responda APENAS com o JSON.\n\n"
-        f"Pedido: {text}\nJSON:"
-    )
-    out = llm.create_chat_completion(messages=[{"role": "user", "content": prompt}], temperature=0.0, max_tokens=900)
-    return _parse_json_loose(out["choices"][0]["message"]["content"])
-
-
-def _parse_json_loose(raw: str) -> dict:
-    """Extrai um objeto JSON mesmo quando o modelo deixa vírgula sobrando, comentários ou corta a resposta."""
-    raw = raw.replace("```json", "").replace("```", "")
-    start = raw.find("{")
-    if start < 0:
-        return {}
-    text = re.sub(r"//[^\n]*", "", raw[start:])
-    text = re.sub(r",\s*([}\]])", r"\1", text)
-    for end in range(len(text), 0, -1):  # tenta do maior trecho para o menor, fechando chaves abertas
-        chunk = text[:end]
-        for tail in ("", "}", "]}", "}}", "]}}"):
-            try:
-                value = json.loads(chunk + tail)
-                if isinstance(value, dict):
-                    return value
-            except ValueError:
-                continue
-        if end < len(text) - 400:
-            break
-    return {}
-
-
 @router.post("/apply-preference")
 def apply_preference(payload: dict, db: Session = Depends(get_db)):
     """Entende um pedido em português e o transforma em preferências do modelo (negrito, fonte, ordem das
@@ -862,12 +818,9 @@ def apply_preference(payload: dict, db: Session = Depends(get_db)):
         llm = get_llm()
         if llm is not None:
             try:
-                patch = sanitize_prefs(_llm_patch(llm, "; ".join(ignored), info["roles"], info["sections"]))
-                if patch:
-                    merged = merge_prefs(prefs, patch)
-                    if merged != prefs:
-                        applied.append("IA: " + ", ".join(sorted(patch.keys())) + " (veja a prévia)")
-                        prefs, ignored = merged, []
+                from resume_engine.layout_ai import ai_fallback
+
+                prefs, ignored = ai_fallback(llm, profile, style, prefs, ignored, info, applied)
             except Exception as e:
                 print(f"[preferência] IA não conseguiu interpretar: {e}", flush=True)
 

@@ -157,6 +157,47 @@ class CourseRead(CourseBase):
         orm_mode = True
 
 
+# --- Language ----------------------------------------------------------------
+
+
+class LanguageBase(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    level: Optional[str] = Field(None, max_length=80)
+    details: Optional[str] = Field(None, max_length=300)
+
+
+class LanguageCreate(LanguageBase):
+    pass
+
+
+class LanguageRead(LanguageBase):
+    id: int
+
+    class Config:
+        orm_mode = True
+
+
+# --- Award -------------------------------------------------------------------
+
+
+class AwardBase(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    issuer: Optional[str] = Field(None, max_length=200)
+    date: Optional[str] = Field(None, max_length=60)  # "2023", "Março 2023", "Dez/2022"
+    description: Optional[str] = None
+
+
+class AwardCreate(AwardBase):
+    pass
+
+
+class AwardRead(AwardBase):
+    id: int
+
+    class Config:
+        orm_mode = True
+
+
 # --- AI Requests -------------------------------------------------------------
 
 
@@ -167,7 +208,9 @@ class EnhanceSummaryRequest(BaseModel):
 class EnhanceDescriptionRequest(BaseModel):
     raw_text: str = Field(..., min_length=5)
     context_type: str = Field(..., description="'experience', 'project' ou 'course'")
-    context_title: Optional[str] = Field(None, description="Cargo, Nome do Projeto ou Nome do Curso")
+    context_title: Optional[str] = Field(
+        None, description="Cargo, Nome do Projeto ou Nome do Curso"
+    )
 
 
 # --- Nested profile ----------------------------------------------------------
@@ -183,6 +226,8 @@ class UserProfileRead(UserProfileBase):
     links: list[LinkRead] = []
     projects: list[ProjectRead] = []
     courses: list[CourseRead] = []
+    languages: list[LanguageRead] = []
+    awards: list[AwardRead] = []
 
     class Config:
         orm_mode = True

@@ -126,6 +126,65 @@ def _page2(note, sections, items, current, patch, applied, ignored, title):
     return ". ".join(rest)
 
 
+MARKER = r"\b(?:seta|setas|marcador\w*|bullets?|bolinha\w*|traco|hifen|simbolo|icone)\b"
+DESC_WORDS = r"\bdescric\w*|\bdetalhes?\b|\bsubitens?\b|\bsegunda linha|\blinha (?:de baixo|abaixo)|\btexto (?:de baixo|abaixo)"
+TITLE_WORDS = r"\btitulos? (?:do|da|dos|das) (?:item|itens|entrada|entradas|premi\w*|projet\w*|cargo\w*)|\bprimeira linha|\bnome (?:do|da) (?:projeto|premi\w*|curso)|\bcargos?\b"
+
+
+def _marks(note, sections, patch, applied, title, current):
+    """Marcadores da descrição/título de uma seção ("remova a seta da descrição da premiação", ou um exemplo
+    "como está / como deve ficar"). Devolve o texto que sobrou para os demais interpretadores."""
+    if not re.search(MARKER, _plain(note)) and not re.search(r"^[ \t]{2,}[-–•▪*][ \t]+\S", note, re.M):
+        return note
+    example = re.search(r"^[ \t]{2,}([-–•▪*])[ \t]+\S", note, re.M)
+    rest, handled = [], False
+    pieces = []
+    for physical in note.split("\n"):
+        if re.match(r"^\s*[⇨•▪➢➤→»*\-–]", physical):
+            continue  # linha de exemplo do usuário: "⇨ Título" / "    - descrição"
+        pieces += re.split(r"[.;]+(?=\s|$)", physical)
+    for line in pieces:
+        c = _plain(line)
+        if re.search(r"\b(?:no momento|atualmente|esta assim|fique assim|fica assim|ficar assim|como esta)\b", c) and not re.search(MARKER, c):
+            continue  # linhas de exemplo e frases que só introduzem o exemplo
+        wants_desc, wants_title = bool(re.search(DESC_WORDS, c)), bool(re.search(TITLE_WORDS, c))
+        if not re.search(MARKER, c) or not (wants_desc or wants_title):
+            rest.append(line)
+            continue
+        ids = _section_ids(c, sections)
+        scopes = ids or ["*"]
+        neg = bool(re.search(r"\b(?:sem|remov\w*|tir\w*|retir\w*|apag\w*|elimin\w*|nao (?:quero|use|usar))\b", c))
+        char = ("-" if re.search(r"traco|hifen", c) else "▪" if re.search(r"quadrad", c)
+                else "•" if re.search(r"bolinha|ponto", c) else None)
+        if example and wants_desc:
+            char = example.group(1) if example.group(1) != "*" else "•"
+        spec = {}
+        field = "desc" if wants_desc else "title"
+        if char and not (neg and not example and not re.search(r"\b(?:troc\w*|mud\w*|use|usar|coloqu\w*|por)\b", c)):
+            spec[field] = char
+        elif neg:
+            spec[field] = "none"
+        if example and wants_desc:
+            spec["indent"] = max(min(len(re.match(r"[ \t]*", example.group(0)).group()) * 3.5, 40), 10)
+        if re.search(r"\b(?:recu\w*|identa\w*|indent\w*|deslocad\w*|para dentro)\b", c):
+            spec["indent"] = 14.0
+        if not spec:
+            rest.append(line)
+            continue
+        for scope in scopes:
+            patch.setdefault("marks", {}).setdefault(scope, {}).update(spec)
+        where = ", ".join(f"“{title[i]}”" for i in ids) if ids else "todas as seções"
+        what = [] 
+        if field in spec:
+            what.append(("marcador da descrição" if field == "desc" else "marcador do título") + ": "
+                        + ("removido" if spec[field] == "none" else spec[field]))
+        if "indent" in spec:
+            what.append(f"recuo de {round(spec['indent'])} pt")
+        applied.append(f"{where}: " + ", ".join(what))
+        handled = True
+    return ". ".join(rest)
+
+
 def interpret_note(note, roles, sections, prefs, items=None):
     """-> (patch, applied, ignored). `roles` = papéis do modelo (originais), `sections` na ordem atual."""
     patch: dict = {}
@@ -146,7 +205,8 @@ def interpret_note(note, roles, sections, prefs, items=None):
         base = roles.get(role, {}).get(key)
         return ((current.get("roles") or {}).get(role) or {}).get(key, base)
 
-    note = _page2(note or "", sections, items or [], current, patch, applied, ignored, title)
+    note = _marks(note or "", sections, patch, applied, title, current)
+    note = _page2(note, sections, items or [], current, patch, applied, ignored, title)
 
     for raw in re.split(r"[.;\n]+|,\s*|\s+e\s+(?=(?:o|a|os|as|um|uma|sem|com|fonte|tudo|titulos?|nome|texto|cursos?|projetos?|experienc|formacao|habilidades)\b)", note):
         c = _plain(raw)
