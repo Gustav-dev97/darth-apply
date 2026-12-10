@@ -18,7 +18,7 @@
 </div>
 
 > [!WARNING]
-> **Status: em desenvolvimento ativo.** As fases 0–4 estão concluídas. A estrutura desktop do Tauri, o frontend em Vue 3, o backend em FastAPI, o **mecanismo de IA multiagente** (Gemma 2 9B para texto + Gemma 3 4B Vision para análise de layout, orquestrados pelo **CrewAI**), o gerador de currículos compatíveis com ATS (DOCX + PDF) a **importação de modelos por drag-and-drop** e o **editor de modelos de currículo** (formatação, ordem das seções, páginas, marcadores e pedidos em linguagem natural) estão totalmente operacionais. Os próximos marcos são o instalador personalizado e a camada de automação com Playwright.
+> **Status: em desenvolvimento ativo.** As fases 0–4 estão concluídas. A estrutura desktop do Tauri, o frontend em Vue 3, o backend em FastAPI, o **mecanismo de IA multiagente** (Gemma 2 9B para texto + Gemma 3 4B Vision para análise de layout, orquestrados pelo **CrewAI**), o gerador de currículos compatíveis com ATS (DOCX + PDF) a **importação de modelos por drag-and-drop** o **editor de modelos de currículo** (formatação, ordem das seções, páginas, marcadores e pedidos em linguagem natural) e a **importação de currículo (PDF/DOCX) que preenche o perfil automaticamente** estão totalmente operacionais. Os próximos marcos são o instalador personalizado e a camada de automação com Playwright.
 
 ## Índice
 
@@ -26,6 +26,7 @@
 - [Tecnologias](#tecnologias)
 - [Desenvolvimento](#desenvolvimento)
 - [Executando o aplicativo (Desenvolvimento)](#executando-o-aplicativo-desenvolvimento)
+- [Importar currículo para o perfil](#importar-curriculo-para-o-perfil)
 - [Modelos de currículo e editor](#modelos-de-curriculo-e-editor)
 - [Modelos de IA Locais](#modelos-de-ia-locais)
 - [Compilação da Versão de Lançamento](#compilacao-da-versao-de-lancamento)
@@ -62,7 +63,8 @@ Princípios fundamentais:
 | IA (visão) | **llama-cpp-python + Gemma 3 4B Vision** | Análise visual do layout de currículos enviados |
 | Banco de dados | **SQLite + SQLAlchemy** | Persistência local |
 | Documentos | **python-docx + LibreOffice headless** | Geração de DOCX e PDF compatíveis com ATS |
-| Análise de PDF | **PyMuPDF** | Extração determinística de geometria (colunas, fontes, ícones) |
+| Análise de PDF | **PyMuPDF** | Extração determinística de geometria (colunas, fontes, ícones) e texto, inclusive hiperlinks |
+| Leitura de DOCX | **python-docx** | Texto, tabelas e hiperlinks de currículos DOCX importados |
 | Prévia | **LibreOffice headless + PyMuPDF** | Prévia multipágina do currículo idêntica ao arquivo gerado |
 | Automação | **Playwright** *(planejado)* | Automação do navegador e preenchimento de formulários |
 
@@ -114,6 +116,44 @@ O que esse comando faz internamente:
 > [!TIP]
 > Você não precisa mais abrir dois terminais nem iniciar servidores manualmente. Basta executar `pnpm dev` e começar a programar. Se precisar interromper tudo, pressione `Ctrl+C` uma vez.
 
+## Importar currículo para o perfil
+
+Na aba **Perfil**, o usuário arrasta um **PDF ou DOCX** (ou clica para escolher) e o Darth Apply preenche o perfil e as outras abas: dados pessoais, resumo, experiências, formação, projetos, cursos, prêmios, idiomas, habilidades e links. Opcionalmente, o mesmo arquivo também é salvo como **modelo de currículo** (só o visual, nunca o conteúdo).
+
+### Fluxo
+
+1. **Envio:** o arquivo é lido e a extração roda em segundo plano; a tela mostra o progresso (*"Lendo Experiência…"*) e permite cancelar.
+2. **Conferência:** nada é gravado ainda. O usuário revisa os dados pessoais (editáveis), desmarca itens ou seções inteiras e vê os avisos (ex.: *"não achei esse texto no arquivo"*). Itens sem data de início, que o banco exige, aparecem como não importáveis.
+3. **Salvar:** **Mesclar** (padrão) acrescenta o que ainda não existe, sem duplicar nem sobrescrever o que já foi cadastrado; **Substituir** troca as seções importadas e pede confirmação. A gravação é *tudo ou nada*.
+
+### Como a extração funciona
+
+A IA faz o mínimo possível, e o texto do usuário nunca é reescrito:
+
+- **Sem IA (regras):** nome, e-mail, telefone, cidade/UF, links, resumo, idiomas e habilidades. Colunas lado a lado são lidas coluna por coluna, e o texto de PDF é reconstruído pela linha de base, o que junta palavras soltas de texto justificado. Ícones de fontes viram separadores.
+- **Com o Gemma 2:** em experiência, formação, cursos, projetos e prêmios, a IA só indica **onde cada item começa** e os campos curtos (cargo, empresa, datas, link). As **descrições são copiadas literalmente** das linhas do arquivo, o que é mais rápido e evita invenção. Nomes que a IA cita e não existem no arquivo geram aviso.
+- **Hiperlinks escondidos** ("Demo", "GitHub") têm o endereço incluído no texto, então cada projeto recebe o seu próprio link.
+- **Seções mistas** ("Experiência e principais projetos"): cada item é classificado pelo texto, não só pelo palpite da IA. Hiperlink no título, cargo igual à empresa ou falta de cargo/empresa indicam **projeto**.
+- Seções com título fora do padrão são reconhecidas quando escritas em maiúsculas (ex.: *FORMAÇÃO COMPLEMENTAR*), e linhas como `Idiomas:` ou `Tecnologias:` dentro de outra seção são movidas para o lugar certo.
+
+### Limitações conhecidas
+
+- PDF escaneado (imagem) não é lido; é preciso ter texto selecionável.
+- Se o modelo de texto (Gemma 2) não estiver instalado, só contato, resumo, idiomas, habilidades e links são importados.
+- Experiência e formação precisam de data de início para serem salvas; se só houver uma data, ela é usada como início e o item recebe um aviso.
+- Um emprego cujo título tenha hiperlink pode ser tratado como projeto.
+- A extração pelo Gemma 2 9B pode errar em currículos de layout muito criativo; por isso há sempre a etapa de conferência antes de gravar.
+
+### Rotas (`/api/profile`)
+
+| Método | Rota | Função |
+|---|---|---|
+| POST | `/import-resume` | Envia o arquivo (`file`, .pdf/.docx) e devolve `{job_id}` |
+| GET | `/import-resume/{job_id}` | Progresso e resultado (`status`: `running`, `done`, `error`) |
+| POST | `/import-resume/apply` | Grava o que o usuário confirmou (`mode`: `merge` ou `replace`) |
+
+O modelo de currículo opcional reaproveita `/api/resume/analyze-style` e `/api/resume/save-style`.
+
 ## Modelos de currículo e editor
 
 O Darth Apply gera o currículo **copiando o layout** de um modelo importado (PDF/DOCX): colunas, fontes, cores, linhas, ícones, paginação. Depois de importar, o usuário pode **editar o modelo dentro do aplicativo** — no upload e também na hora de gerar o currículo — e as preferências ficam **salvas por modelo**. A prévia e o arquivo gerado usam o mesmo caminho de renderização, então o que aparece na prévia é o que sai no DOCX/PDF.
@@ -151,7 +191,7 @@ O Darth Apply usa **três arquivos de modelo** rodando localmente. Nenhum deles 
 
 | Arquivo | Tamanho | Função |
 |---|---|---|
-| `gemma-2-9b-it-Q6_K.gguf` | ~7 GB | **Texto** — reescreve resumo, experiências, projetos e cursos |
+| `gemma-2-9b-it-Q6_K.gguf` | ~7 GB | **Texto** — reescreve resumo, experiências, projetos e cursos; interpreta pedidos do editor; lê currículos importados |
 | `gemma-3-4b-it-Q4_K_M.gguf` | ~3 GB | **Visão** — analisa o layout de currículos enviados |
 | `mmproj-model-f16.gguf` | ~850 MB | Projetor de visão (obrigatório para o Gemma 3) |
 
@@ -218,7 +258,7 @@ O backend inicia **dois servidores** `llama-cpp` em segundo plano (portas **8001
 
 | Porta | Modelo | Uso |
 |---|---|---|
-| 8001 | Gemma 2 9B | Todas as operações de texto (resumo, experiências, projetos, cursos) e interpretação de pedidos de edição do layout |
+| 8001 | Gemma 2 9B | Todas as operações de texto (resumo, experiências, projetos, cursos), interpretação de pedidos de edição do layout e leitura de currículos importados |
 | 8003 | Gemma 3 Vision | Análise de layout de currículos na aba "Importar Modelo" |
 
 O **CrewAI** orquestra os agentes: o de visão (Gemma 3) descreve o layout, e o de texto (Gemma 2) compila o STYLE final. O mesmo modelo de texto (Gemma 2) também converte pedidos de edição de layout em ajustes validados (veja [Modelos de currículo e editor](#modelos-de-curriculo-e-editor)). Se o Gemma 3 estiver ausente, a análise visual é desabilitada, mas o resto do app funciona normalmente.
@@ -256,7 +296,8 @@ O instalador final será dividido em arquivos de múltiplos volumes (DarthApply-
 darth-apply/
 ├── app/                          # Frontend Vue 3
 │   ├── components/
-│   │   ├── ProfileForm.vue
+│   │   ├── ProfileForm.vue           # Dados pessoais + importar currículo
+│   │   ├── ResumeImporter.vue        # Drag-and-drop de PDF/DOCX que preenche o perfil (progresso, conferência, mesclar/substituir)
 │   │   ├── ExperienceList.vue
 │   │   ├── EducationList.vue
 │   │   ├── CourseList.vue
@@ -283,7 +324,7 @@ darth-apply/
 │   │   ├── proxy.py              # Proxy OpenAI-compatível (Gemma 2)
 │   │   └── vision_server.py      # Servidor dedicado do Gemma 3 Vision
 │   ├── api/
-│   │   ├── profile.py            # CRUD do perfil
+│   │   ├── profile.py            # CRUD do perfil + importar currículo (/import-resume, /import-resume/apply)
 │   │   ├── resume.py             # IA + geração + análise de layout + prévia + editor (/style-editor, /preview-style, /apply-preference)
 │   │   ├── schemas.py            # Schemas Pydantic
 │   │   └── llm_manager.py        # Carregador do modelo GGUF de texto
@@ -296,6 +337,7 @@ darth-apply/
 │       ├── layout_nl.py          # Interpretador determinístico de pedidos em português
 │       ├── layout_ops.py         # Ajustes livres por linha (esquema fechado, seleção e aplicação no DOCX)
 │       ├── layout_ai.py          # Gemma 2 → ajustes livres, com validação e nova tentativa
+│       ├── resume_import.py      # Lê PDF/DOCX e extrai o perfil (regras + Gemma 2), em segundo plano
 │       ├── pdf_exporter.py       # DOCX → PDF via LibreOffice
 │       ├── ats_checker.py        # Verificação ATS
 │       └── models/               # STYLEs disponíveis (incluindo os importados por IA); as preferências do editor
@@ -314,6 +356,7 @@ darth-apply/
 | 3 | Mecanismo de IA local (Gemma 2) para reformulação de resumo, experiência, projetos e cursos | ✅ Concluído |
 | 4 | Mente colmeia (CrewAI): Gemma 3 Vision + análise de layout + importação de modelos por drag-and-drop | ✅ Concluído |
 | 4.1 | Editor de modelos: formatação, ordem/colunas, páginas, marcadores, desfazer/refazer, pedidos em português e ajustes livres por IA | ✅ Concluído |
+| 4.2 | Importar currículo (PDF/DOCX): preenche perfil e abas, conferência antes de gravar, mesclar/substituir, modelo opcional | ✅ Concluído |
 | 5 | Instalador Inno Setup com modelos de IA incluídos | 🚧 Próximo |
 | 6 | Título profissional gerado por IA | 🚧 Próximo |
 | 7 | Descoberta de vagas + mecanismo de correspondência | ⏳ Planejado |
