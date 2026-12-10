@@ -6,6 +6,10 @@ import {
   enhanceSummary,
   type UserProfileInput,
 } from "../services/api";
+import ResumeImporter from "./ResumeImporter.vue";
+
+// avisa o componente pai (ProfileView) que os dados do perfil mudaram por fora das abas
+const emit = defineEmits<{ imported: [] }>();
 
 const form = ref<UserProfileInput>({
   full_name: "",
@@ -96,12 +100,21 @@ async function save() {
   }
 }
 
+// depois de importar um currículo: recarrega este formulário e avisa quem mostra as outras abas
+async function onImported() {
+  await load();
+  success.value = "Currículo importado! Revise os dados abaixo e nas outras abas.";
+  emit("imported");
+}
+
 onMounted(load);
 </script>
 
 <template>
   <div class="profile-form">
     <h2>Perfil Profissional</h2>
+
+    <ResumeImporter @imported="onImported" />
 
     <p v-if="loading">Carregando perfil…</p>
 

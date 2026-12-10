@@ -429,3 +429,107 @@ export async function updateTemplate(
     body: JSON.stringify({ style, preference_note }),
   });
 }
+// --- Importar currículo (PDF/DOCX) -------------------------------------------
+
+export type ImportKind =
+  | "experiences"
+  | "educations"
+  | "skills"
+  | "links"
+  | "projects"
+  | "courses"
+  | "languages"
+  | "awards";
+
+export interface ImportedItem {
+  /** Preenchido pelo backend quando o item não pode ser salvo (ex.: "sem data de início"). */
+  invalid?: string;
+  [field: string]: any;
+}
+
+export interface ImportedResume {
+  profile: {
+    full_name: string | null;
+    email: string | null;
+    phone: string | null;
+    city: string | null;
+    state: string | null;
+    headline: string | null;
+    summary: string | null;
+  };
+  experiences: ImportedItem[];
+  educations: ImportedItem[];
+  skills: ImportedItem[];
+  links: ImportedItem[];
+  projects: ImportedItem[];
+  courses: ImportedItem[];
+  languages: ImportedItem[];
+  awards: ImportedItem[];
+  warnings: string[];
+}
+
+export interface ImportJob {
+  status: "running" | "done" | "error";
+  progress: number; // 0..1
+  message: string;
+  result: ImportedResume | null;
+  error: string | null;
+}
+
+export interface ImportReport {
+  added: Partial<Record<ImportKind, number>>;
+  skipped: Partial<Record<ImportKind, number>>;
+  invalid: string[];
+}
+
+/** Envia o arquivo e devolve o id da tarefa (a leitura com IA roda em segundo plano). */
+export async function startResumeImport(file: File): Promise<string> {
+  const body = new FormData();
+  body.append("file", file);
+  const res = await _req<{ job_id: string }>(`${API_BASE}/api/profile/import-resume`, {
+    method: "POST",
+    body,
+  });
+  return res.job_id;
+}
+
+export async function getResumeImportJob(jobId: string): Promise<ImportJob> {
+  return _req<ImportJob>(`${API_BASE}/api/profile/import-resume/${encodeURIComponent(jobId)}`);
+}
+
+export async function applyResumeImport(
+  mode: "merge" | "replace",
+  data: Partial<ImportedResume>,
+): Promise<{ report: ImportReport; profile: UserProfile }> {
+  return _req(`${API_BASE}/api/profile/import-resume/apply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode, data }),
+  });
+}
+
+/**
+ * Usa o mesmo arquivo como modelo de layout (opcional): analisa o visual e salva.
+ * Reaproveita /analyze-style e /save-style do editor de modelos.
+ */
+export async function saveFileAsResumeModel(file: File, modelName: string): Promise<string> {
+  const form = new FormData();
+  form.append("file", file);
+  const analyzed = await _req<{ style: any }>(`${API_BASE}/api/resume/analyze-style`, {
+    method: "POST",
+    body: form,
+  });
+  const base =
+    modelName.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 30) || "meu_modelo";
+  for (let n = 1; n <= 20; n++) {
+    const model_id = n === 1 ? base : `${base}_${n}`;
+    const res = await fetch(`${API_BASE}/api/resume/save-style`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ style: { ...analyzed.style, name: modelName || model_id }, model_id }),
+    });
+    if (res.ok) return model_id;
+    if (res.status !== 409) throw new Error(`Falha ao salvar o modelo (${res.status}): ${await res.text()}`);
+  }
+  throw new Error("Não consegui escolher um nome livre para o modelo.");
+}
